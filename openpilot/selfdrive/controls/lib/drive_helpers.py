@@ -14,8 +14,16 @@ MAX_LATERAL_JERK = 5.0  # m/s^3
 MAX_LATERAL_ACCEL_NO_ROLL = 3.0  # m/s^2
 
 
-def should_stop(v_ego: float, a_target: float) -> bool:
-  return bool(v_ego < 0.3 and a_target < 0.1)
+STOP_SPEED = 0.3
+# CarParams.vEgoStopping is deprecated on this base, keep yeetfollow's Rivian value (0.25) per brand
+STOP_SPEED_BRAND = {"rivian": 0.25}
+
+
+def get_stop_speed(CP) -> float:
+  return STOP_SPEED_BRAND.get(CP.brand, STOP_SPEED)
+
+def should_stop(v_ego: float, a_target: float, stop_speed: float = STOP_SPEED) -> bool:
+  return bool(v_ego < stop_speed and a_target < 0.1)
 
 def clamp(val, min_val, max_val):
   clamped_val = float(np.clip(val, min_val, max_val))

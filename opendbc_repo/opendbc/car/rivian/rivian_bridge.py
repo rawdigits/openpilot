@@ -55,6 +55,8 @@ class RivianBridge:
     self._params = params
     self._requested_personality = None
     self._last_written_personality = None
+    # TrafficSignOffset: 0=off, 1/2/3 = sign speed +5/10/15 %, read here so carstate never touches Params
+    self.sign_offset = 1
     self._thread = threading.Thread(target=self._poll_loop, name="rivian_bridge", daemon=True)
     if start:
       self._thread.start()
@@ -77,6 +79,7 @@ class RivianBridge:
     while True:
       self._poll_once()
       self._sync_personality()
+      self._read_sign_offset()
       time.sleep(POLL_INTERVAL)
 
   def request_personality(self, personality):
@@ -102,6 +105,17 @@ class RivianBridge:
       self._last_written_personality = personality
     except Exception:
       carlog.exception("Unable to sync Rivian bridge personality")
+
+  def _read_sign_offset(self):
+    try:
+      if self._params is None:
+        from openpilot.common.params import Params
+        self._params = Params()
+      offset = self._params.get("TrafficSignOffset", return_default=True)
+      if type(offset) is int and offset in (0, 1, 2, 3):
+        self.sign_offset = offset
+    except Exception:
+      pass
 
   @property
   def set_speed_ms(self):

@@ -5,7 +5,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.rivian.values import DBC, GEAR_MAP, RivianFlags
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.rivian_bridge import RivianBridge
-from opendbc.sunnypilot.car.rivian.carstate_ext import CarStateExt
+from opendbc.sunnypilot.car.rivian.carstate_ext import CarStateExt, MAX_SET_SPEED
 
 GearShifter = structs.CarState.GearShifter
 
@@ -27,6 +27,8 @@ class CarState(CarStateBase, CarStateExt):
 
     self.bridge = RivianBridge() if CP.openpilotLongitudinalControl else None
     self._last_bridge_speed_cluster = 0.
+    self.sign_speed = 10.  # dash m/s, last valid traffic sign
+    self._gas_override = False
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -124,7 +126,7 @@ class CarState(CarStateBase, CarStateExt):
     self.eac_status = int(cp.vl["EPAS_AdasStatus"]["EPAS_EacStatus"])
     self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])
 
-    self.update_bridge(ret)
+    self.update_bridge(ret, int(cp_adas.vl["ACM_tsrCmd"]["ACM_tsrSpdDisClsMain"]))
     CarStateExt.update(self, ret, can_parsers)
     if self.bridge is not None and not self.bridge.stale and self.bridge.follow_personality >= 0:
       # The bridge supplies the absolute gap. Do not also cycle it from the
@@ -133,11 +135,25 @@ class CarState(CarStateBase, CarStateExt):
 
     return ret, ret_sp
 
-  def update_bridge(self, ret: structs.CarState) -> None:
+  def update_bridge(self, ret: structs.CarState, tsr_speed: int = 0) -> None:
     if self.bridge is None:
       return
     if not ret.cruiseState.enabled:
       self._last_bridge_speed_cluster = 0.
+      self._gas_override = False
+
+    # yeetfollow traffic sign detection: a newly detected sign within ~20 mph of the
+    # set speed moves it to the sign + TrafficSignOffset. There the bridge rewrote the
+    # set speed every frame, so this only took effect without a bridge target or
+    # during an accelerator override.
+    sign_speed = self.sign_speed
+    if tsr_speed not in (0, 254, 255):  # 0=No Recognition, 254=Reserved, 255=Invalid
+      sign_speed = min(tsr_speed * CV.MPH_TO_MS, MAX_SET_SPEED)  # 253=Unlimited_Speed
+    bridge_target = not self.bridge.stale and self.bridge.set_speed_ms > 0
+    if sign_speed != self.sign_speed and abs(self.set_speed_cluster - sign_speed) <= 9 and \
+       self.bridge.sign_offset != 0 and (not bridge_target or self._gas_override):
+      self.set_speed_cluster = sign_speed * (1 + 5 * self.bridge.sign_offset / 100)
+    self.sign_speed = sign_speed
 
     # Follow sync is independent of gasPressed AND cruise engagement. Keep
     # this at the top level: nesting under gas override caused 06f98b3's bug.
@@ -148,12 +164,14 @@ class CarState(CarStateBase, CarStateExt):
       if ret.cruiseState.enabled and target_cluster_ms > 0 and abs(target_cluster_ms - self._last_bridge_speed_cluster) > 0.01:
         self._last_bridge_speed_cluster = target_cluster_ms
         self.set_speed_cluster = target_cluster_ms
+        self._gas_override = False
 
     # Hold an accelerator override until the bridge set speed changes. Applying
     # bridge changes only once also lets the kit's speed buttons keep working.
     # Compare and store dash speeds; CarStateExt converts only the planner output.
     if ret.cruiseState.enabled and ret.gasPressed and ret.vEgoCluster > self.set_speed_cluster:
       self.set_speed_cluster = ret.vEgoCluster
+      self._gas_override = True
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):

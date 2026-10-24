@@ -17,7 +17,7 @@ from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 ButtonType = structs.CarState.ButtonEvent.Type
 
 MAX_SET_SPEED = 50.0  # dash m/s (180 kph)
-MIN_SET_SPEED = 20 * CV.MPH_TO_MS
+MIN_SET_SPEED = 1.0  # dash m/s, yeetfollow
 MIN_SPEED_FOR_RATIO = 5.0  # m/s, avoid cluster quantization near standstill
 SPEED_RATIO_TAU = 5.0  # seconds
 

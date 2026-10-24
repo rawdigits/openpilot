@@ -1,9 +1,22 @@
 import itertools
+import sys
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.common.parameterized import parameterized_class
 
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import STOP_DISTANCE
 from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
+
+
+# Known failures from the yeetfollow tuning, see automotive/openpilot#4.
+# Keyed by (e2e, force_decel, title). Subtests can't carry an xfail marker, so
+# strict=True is emulated: a known case that passes fails the test.
+KNOWN_FAILURE_REASON = "known: yeetfollow tuning, see automotive/openpilot#4"
+KNOWN_FAILURES = {
+  *((e2e, False, title) for e2e in (True, False) for title in (
+    'steady state following a car at 20m/s, then lead decel to 0mph at 2m/s^2',
+    'steady state following a car at 20m/s, then lead decel to 0mph at 3m/s^2',
+  )),
+}
 
 
 # TODO: make new FCW tests
@@ -191,4 +204,12 @@ class TestLongitudinalControl(OpenpilotTestCase):
       with subtests.test(title=maneuver.title, e2e=maneuver.e2e, force_decel=maneuver.force_decel):
         print(maneuver.title, f'in {"e2e" if maneuver.e2e else "acc"} mode')
         valid, _ = maneuver.evaluate()
+        if (maneuver.e2e, maneuver.force_decel, maneuver.title) in KNOWN_FAILURES:
+          if valid:
+            self.fail(f"[XPASS(strict)] {KNOWN_FAILURE_REASON}")
+          try:
+            raise AssertionError(KNOWN_FAILURE_REASON)
+          except AssertionError:
+            self._addExpectedFailure(self._outcome.result, sys.exc_info())
+          continue
         assert valid

@@ -27,6 +27,10 @@ DESCRIPTIONS = {
     "In relaxed mode sunnypilot will stay further away from lead cars. On supported cars, you can cycle through these personalities with " +
     "your steering wheel distance button."
   ),
+  "TrafficSignOffset": tr_noop(
+    "Adjust the traffic sign detection sensitivity. Off will disable the feature, " +
+    "while the percentage values increase detection sensitivity."
+  ),
   "IsLdwEnabled": tr_noop(
     "Receive alerts to steer back into the lane when your vehicle drifts over a detected lane line " +
     "without a turn signal activated while driving over 31 mph (50 km/h)."
@@ -106,6 +110,16 @@ class TogglesLayout(Widget):
       icon="speed_limit.png"
     )
 
+    self._traffic_sign_setting = multiple_button_item(
+      lambda: tr("Traffic Sign Detection"),
+      lambda: tr(DESCRIPTIONS["TrafficSignOffset"]),
+      buttons=[lambda: tr("Off"), lambda: tr("+5%"), lambda: tr("+10%"), lambda: tr("+15%")],
+      button_width=225,
+      callback=self._set_traffic_sign_offset,
+      selected_index=self._params.get("TrafficSignOffset", return_default=True),
+      icon="road.png"
+    )
+
     self._toggles = {}
     self._locked_toggles = set()
     for param, (title, desc, icon, needs_restart) in self._toggle_defs.items():
@@ -138,6 +152,7 @@ class TogglesLayout(Widget):
       # insert longitudinal personality after NDOG toggle
       if param == "DisengageOnAccelerator":
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
+        self._toggles["TrafficSignOffset"] = self._traffic_sign_setting
 
     self._update_experimental_mode_icon()
     self._scroller = Scroller(list(self._toggles.values()), line_separator=True, spacing=0)
@@ -247,3 +262,6 @@ class TogglesLayout(Widget):
 
   def _set_longitudinal_personality(self, button_index: int):
     self._params.put("LongitudinalPersonality", button_index, block=True)
+
+  def _set_traffic_sign_offset(self, button_index: int):
+    self._params.put("TrafficSignOffset", button_index, block=True)
