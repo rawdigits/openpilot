@@ -1,0 +1,40 @@
+name: prebuilt
+
+# Build a release-style prebuilt tree for tizi (comma 3X) the way the branch's
+# build_release.sh does, run the Rivian/safety/longitudinal tests, then publish
+# <branch>-prebuilt. See .forgejo/prebuilt/build.sh.
+on:
+  push:
+    branches: [yeetfollow, yeet-angle]
+  workflow_dispatch:
+
+concurrency:
+  group: prebuilt-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Native linux arm64 (AGNOS userspace runs under proot, no emulation).
+    # The repo's device builds need aarch64 AGNOS binaries; incus-docker is x86_64 only.
+    runs-on: linux-arm64
+    timeout-minutes: 240
+    steps:
+      - name: Build, test and publish ${{ github.ref_name }}-prebuilt
+        env:
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO_URL: http://ci:${{ github.token }}@git.rednu.com:8090/${{ github.repository }}.git
+          # Optional repo secret: a GitHub token with push access to rawdigits/openpilot.
+          # Only <branch>-prebuilt is pushed there, never the source branches.
+          GH_TOKEN: ${{ secrets.GH_PREBUILT_TOKEN }}
+        run: |
+          set -euo pipefail
+          GH_PUSH_URL=""
+          if [ -n "$GH_TOKEN" ]; then GH_PUSH_URL="https://x-access-token:$GH_TOKEN@github.com/rawdigits/openpilot.git"; fi
+          export GH_PUSH_URL
+          # Scripts come from the pushed commit itself.
+          rm -rf "$HOME/ci-scripts" && mkdir -p "$HOME/ci-scripts"
+          git init -q "$HOME/ci-scripts"
+          git -C "$HOME/ci-scripts" fetch -q --depth 1 "$REPO_URL" "$SHA"
+          git -C "$HOME/ci-scripts" checkout -q FETCH_HEAD -- .forgejo/prebuilt
+          bash "$HOME/ci-scripts/.forgejo/prebuilt/build.sh"
