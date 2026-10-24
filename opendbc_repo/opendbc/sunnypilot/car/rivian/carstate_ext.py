@@ -38,7 +38,7 @@ class CarStateExt:
     self.decrease_counter = 0
 
   def update_longitudinal_upgrade(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> None:
-    cp_park = can_parsers[Bus.alt]
+    harness = bool(self.CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
     cp_adas = can_parsers[Bus.adas]
     cp = can_parsers[Bus.pt]
 
@@ -46,16 +46,20 @@ class CarStateExt:
     prev_decrease_button = self.decrease_button
 
     if self.CP.openpilotLongitudinalControl:
-      # distance scroll wheel
-      right_scroll = cp_park.vl["WheelButtons_Fwd"]["RightButton_Scroll"]
-      if right_scroll != 255:
-        if self.distance_button != right_scroll:
-          ret.buttonEvents = [structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise)]
-        self.distance_button = right_scroll
+      # the stock harness has no forwarded wheel buttons, the Rivian bridge sets speed and gap there
+      if harness:
+        cp_park = can_parsers[Bus.alt]
 
-      # button logic for set-speed
-      self.increase_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_RightClick"] == 2
-      self.decrease_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_LeftClick"] == 2
+        # distance scroll wheel
+        right_scroll = cp_park.vl["WheelButtons_Fwd"]["RightButton_Scroll"]
+        if right_scroll != 255:
+          if self.distance_button != right_scroll:
+            ret.buttonEvents = [structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise)]
+          self.distance_button = right_scroll
+
+        # button logic for set-speed
+        self.increase_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_RightClick"] == 2
+        self.decrease_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_LeftClick"] == 2
 
       self.increase_counter = self.increase_counter + 1 if self.increase_button else 0
       self.decrease_counter = self.decrease_counter + 1 if self.decrease_button else 0
@@ -99,11 +103,13 @@ class CarStateExt:
       ret.cruiseState.speed = self.set_speed_cluster * self.cluster_speed_ratio.x
 
     if self.CP.enableBsm:
+      cp_park = can_parsers[Bus.alt]
       ret.leftBlindspot = cp_park.vl["BSM_BlindSpotIndicator_Fwd"]["BSM_BlindSpotIndicator_Left"] != 0
       ret.rightBlindspot = cp_park.vl["BSM_BlindSpotIndicator_Fwd"]["BSM_BlindSpotIndicator_Right"] != 0
 
   def update(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> None:
-    if self.CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE:
+    # openpilot longitudinal on the stock harness is only enabled without the angle kit
+    if self.CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE or self.CP.openpilotLongitudinalControl:
       self.update_longitudinal_upgrade(ret, can_parsers)
 
   @staticmethod

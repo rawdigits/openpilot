@@ -11,6 +11,7 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.rivian.values import RivianFlags
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -20,7 +21,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
-from openpilot.sunnypilot.modeld_v2.modeld_base import get_lat_smooth_seconds
+from openpilot.sunnypilot.modeld_v2.modeld_base import get_lat_smooth_seconds, lat_smooth_scheduled
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
@@ -71,10 +72,12 @@ class Controls(ControlsExt):
 
     self.LaC = ControlsExt.initialize_lateral_control(self, self.LaC, self.CI, DT_CTRL)
 
-    # Rivian steers on the angle channel with a cooperative torque fallback; run the stock
-    # angle controller alongside so angle mode gets upstream saturation warnings
-    self.LaC_angle = LatControlAngle(self.CP, self.CP_SP, self.CI, DT_CTRL) if self.CP.brand == 'rivian' else None
+    # Rivian with the angle kit steers on the angle channel with a cooperative torque fallback; run the stock
+    # angle controller alongside so angle mode gets upstream saturation warnings. Without the kit it is torque only.
+    rivian_angle = self.CP.brand == 'rivian' and bool(self.CP.flags & RivianFlags.ANGLE_KIT)
+    self.LaC_angle = LatControlAngle(self.CP, self.CP_SP, self.CI, DT_CTRL) if rivian_angle else None
     self.angle_steering = False
+    self.lat_smooth_scheduled = lat_smooth_scheduled(self.CP)
 
   def update(self):
     self.sm.update(15)
@@ -150,7 +153,7 @@ class Controls(ControlsExt):
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
-    lat_delay = self.sm["lateralDelay"].lateralDelay + get_lat_smooth_seconds(CS.vEgo, LAT_SMOOTH_SECONDS)
+    lat_delay = self.sm["lateralDelay"].lateralDelay + get_lat_smooth_seconds(CS.vEgo, LAT_SMOOTH_SECONDS, self.lat_smooth_scheduled)
 
     actuators.curvature = self.desired_curvature
     if self.LaC_angle is not None:

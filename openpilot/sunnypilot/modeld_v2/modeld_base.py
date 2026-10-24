@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import numpy as np
 
+from opendbc.car.rivian.values import RivianFlags
 from openpilot.common.params import Params
 
 # Speed-scheduled lateral action smoothing: high-bandwidth angle-control plants (Rivian EPAS)
@@ -16,7 +17,14 @@ LAT_SMOOTH_BP = [2.0, 8.0]  # m/s
 LAT_SMOOTH_MAX = 0.4  # s, at crawl speed
 
 
-def get_lat_smooth_seconds(v_ego: float, base: float = 0.0) -> float:
+def lat_smooth_scheduled(CP) -> bool:
+  # a Rivian without the angle kit steers on torque only, keep the stock smoothing there
+  return not (CP.brand == 'rivian' and not CP.flags & RivianFlags.ANGLE_KIT)
+
+
+def get_lat_smooth_seconds(v_ego: float, base: float = 0.0, scheduled: bool = True) -> float:
+  if not scheduled:
+    return base
   return max(base, float(np.interp(v_ego, LAT_SMOOTH_BP, [LAT_SMOOTH_MAX, 0.0])))
 
 

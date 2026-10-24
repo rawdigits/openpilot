@@ -22,12 +22,11 @@ class CarInterface(CarInterfaceBase):
     if 0x321 not in fingerprint[0]:
       ret.flags |= RivianFlags.GEN2.value
 
-    # no angle upgrade installed
-    if 0x1310 not in fingerprint[1]:
-      ret.dashcamOnly = True
+    # angle upgrade installed, decided once at startup from the fingerprint
+    if 0x1310 in fingerprint[1]:
+      ret.flags |= RivianFlags.ANGLE_KIT.value
+      ret.safetyConfigs[0].safetyParam |= RivianSafetyFlags.ANGLE_KIT.value
 
-    ret.steerActuatorDelay = 0.1
-    ret.steerAtStandstill = True
     ret.steerLimitTimer = 0.4
     CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
@@ -35,16 +34,34 @@ class CarInterface(CarInterfaceBase):
     ret.steerControlType = structs.CarParams.SteerControlType.torque
     ret.radarUnavailable = True
 
-    # TODO: pending finding/handling missing set speed
-    ret.alphaLongitudinalAvailable = False
-    if alpha_long:
+    if ret.flags & RivianFlags.ANGLE_KIT:
+      ret.steerActuatorDelay = 0.1
+      ret.steerAtStandstill = True
+
+      # TODO: pending finding/handling missing set speed
+      ret.alphaLongitudinalAvailable = False
+      if alpha_long:
+        ret.openpilotLongitudinalControl = True
+        ret.safetyConfigs[0].safetyParam |= RivianSafetyFlags.LONG_CONTROL.value
+    else:
+      # no angle kit: torque steering only, as on yeetfollow
+      ret.steerActuatorDelay = 0.15
+
+      # yeetfollow runs openpilot longitudinal on the stock harness, the Rivian bridge supplies set speed and gap
+      ret.alphaLongitudinalAvailable = True
       ret.openpilotLongitudinalControl = True
       ret.safetyConfigs[0].safetyParam |= RivianSafetyFlags.LONG_CONTROL.value
+      ret.radarUnavailable = False
 
-    ret.longitudinalActuatorDelay = 0.25
-    ret.stopAccel = -0.2
-    ret.longitudinalTuning.kiBP = [0.]
-    ret.longitudinalTuning.kiV = [0.2]
+    if ret.flags & RivianFlags.ANGLE_KIT:
+      ret.longitudinalActuatorDelay = 0.25
+      ret.stopAccel = -0.2
+      ret.longitudinalTuning.kiBP = [0.]
+      ret.longitudinalTuning.kiV = [0.2]
+    else:
+      # yeetfollow's longitudinal tune for the stock harness
+      ret.longitudinalActuatorDelay = 0.35
+      ret.stopAccel = 0
 
     return ret
 

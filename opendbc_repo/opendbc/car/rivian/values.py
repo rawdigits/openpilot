@@ -42,10 +42,13 @@ class RivianPlatformConfig(PlatformConfig):
 
 class RivianFlags(IntFlag):
   GEN2 = 1
+  # xnor angle kit present (0x1310 on bus 1), otherwise steer on torque only
+  ANGLE_KIT = 2
 
 
 class RivianSafetyFlags(IntFlag):
   LONG_CONTROL = 1
+  ANGLE_KIT = 2
 
 
 class CAR(Platforms):

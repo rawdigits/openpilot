@@ -26,12 +26,7 @@ def checksum(msg):
   return addr, ret, bus
 
 
-class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, common.DriverTorqueSteeringSafetyTest,
-                           common.LongitudinalAccelSafetyTest):
-
-  TX_MSGS = [[0x100, 0], [0x110, 0], [0x120, 0], [0x321, 2], [0x162, 2]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0x100, 0x110, 0x120), 2: (0x321, 0x162)}
-  FWD_BLACKLISTED_ADDRS = {0: [0x321, 0x162], 2: [0x100, 0x110, 0x120]}
+class TestRivianCommonSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest, common.LongitudinalAccelSafetyTest):
 
   # Torque limits
   MAX_TORQUE_LOOKUP = [9, 17], [350, 250]
@@ -42,20 +37,9 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest,
   DRIVER_TORQUE_ALLOWANCE = 100
   DRIVER_TORQUE_FACTOR = 2
 
-  # Angle limits (VM-based, no simple breakpoint rates)
-  STEER_ANGLE_MAX = 360
-  DEG_TO_CAN = 10
-  ANGLE_RATE_BP = None
-  ANGLE_RATE_UP = None
-  ANGLE_RATE_DOWN = None
-  LATERAL_FREQUENCY = 100
-
   cnt_speed = 0
   cnt_speed_2 = 0
   cnt_angle_cmd = 0
-
-  def _get_steer_cmd_angle_max(self, speed):
-    return get_max_angle_vm(max(speed, 1), self.VM, CarControllerParams)
 
   def _torque_driver_msg(self, torque):
     values = {"EPAS_TorsionBarTorque": torque / 100.0}
@@ -103,6 +87,56 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest,
   def _accel_msg(self, accel: float):
     values = {"ACM_AccelerationRequest": accel}
     return self.packer.make_can_msg_safety("ACM_longitudinalRequest", 0, values)
+
+  def test_wheel_touch(self):
+    # For hiding hold wheel alert on engage
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      values = {
+        "SCCM_WheelTouch_HandsOn": 1 if controls_allowed else 0,
+        "SCCM_WheelTouch_CapacitiveValue": 100 if controls_allowed else 0,
+        "SCCM_WheelTouch_Calibration": 100,
+      }
+      self.assertTrue(self._tx(self.packer.make_can_msg_safety("SCCM_WheelTouch", 2, values)))
+
+  def test_rx_hook(self):
+    # checksum, counter, and quality flag checks
+    for quality_flag in (True, False):
+      for msg_type in ("speed", "speed_2"):
+        self.safety.set_controls_allowed(True)
+        # send multiple times to verify counter checks
+        for _ in range(10):
+          if msg_type == "speed":
+            msg = self._speed_msg(0, quality_flag=quality_flag)
+          elif msg_type == "speed_2":
+            msg = self._speed_msg_2(0, quality_flag=quality_flag)
+
+          self.assertEqual(quality_flag, self._rx(msg))
+          self.assertEqual(quality_flag, self.safety.get_controls_allowed())
+
+        # Mess with checksum to make it fail
+        msg[0].data[0] = 0xff
+        self.assertFalse(self._rx(msg))
+        self.assertFalse(self.safety.get_controls_allowed())
+
+
+class TestRivianSafetyBase(TestRivianCommonSafetyBase, common.AngleSteeringSafetyTest):
+  # xnor angle kit present
+
+  TX_MSGS = [[0x100, 0], [0x110, 0], [0x120, 0], [0x321, 2], [0x162, 2]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x100, 0x110, 0x120), 2: (0x321, 0x162)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x321, 0x162], 2: [0x100, 0x110, 0x120]}
+
+  # Angle limits (VM-based, no simple breakpoint rates)
+  STEER_ANGLE_MAX = 360
+  DEG_TO_CAN = 10
+  ANGLE_RATE_BP = None
+  ANGLE_RATE_UP = None
+  ANGLE_RATE_DOWN = None
+  LATERAL_FREQUENCY = 100
+
+  def _get_steer_cmd_angle_max(self, speed):
+    return get_max_angle_vm(max(speed, 1), self.VM, CarControllerParams)
 
   def test_angle_cmd_when_enabled(self):
     # VM-based limits tested in test_lateral_accel_limit and test_lateral_jerk_limit
@@ -166,37 +200,6 @@ class TestRivianSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest,
         self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
         self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
 
-  def test_wheel_touch(self):
-    # For hiding hold wheel alert on engage
-    for controls_allowed in (True, False):
-      self.safety.set_controls_allowed(controls_allowed)
-      values = {
-        "SCCM_WheelTouch_HandsOn": 1 if controls_allowed else 0,
-        "SCCM_WheelTouch_CapacitiveValue": 100 if controls_allowed else 0,
-        "SCCM_WheelTouch_Calibration": 100,
-      }
-      self.assertTrue(self._tx(self.packer.make_can_msg_safety("SCCM_WheelTouch", 2, values)))
-
-  def test_rx_hook(self):
-    # checksum, counter, and quality flag checks
-    for quality_flag in (True, False):
-      for msg_type in ("speed", "speed_2"):
-        self.safety.set_controls_allowed(True)
-        # send multiple times to verify counter checks
-        for _ in range(10):
-          if msg_type == "speed":
-            msg = self._speed_msg(0, quality_flag=quality_flag)
-          elif msg_type == "speed_2":
-            msg = self._speed_msg_2(0, quality_flag=quality_flag)
-
-          self.assertEqual(quality_flag, self._rx(msg))
-          self.assertEqual(quality_flag, self.safety.get_controls_allowed())
-
-        # Mess with checksum to make it fail
-        msg[0].data[0] = 0xff
-        self.assertFalse(self._rx(msg))
-        self.assertFalse(self.safety.get_controls_allowed())
-
 
 class TestRivianStockSafety(TestRivianSafetyBase):
 
@@ -206,7 +209,7 @@ class TestRivianStockSafety(TestRivianSafetyBase):
     self.VM = VehicleModel(get_safety_CP())
     self.packer = CANPackerSafety("rivian_primary_actuator")
     self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.rivian, 0)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.rivian, RivianSafetyFlags.ANGLE_KIT)
     self.safety.init_tests()
 
   def test_adas_status(self):
@@ -228,8 +231,55 @@ class TestRivianLongitudinalSafety(TestRivianSafetyBase):
     self.VM = VehicleModel(get_safety_CP())
     self.packer = CANPackerSafety("rivian_primary_actuator")
     self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.rivian, RivianSafetyFlags.LONG_CONTROL)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.rivian, RivianSafetyFlags.ANGLE_KIT | RivianSafetyFlags.LONG_CONTROL)
     self.safety.init_tests()
+
+
+class TestRivianTorqueSafetyBase(TestRivianCommonSafetyBase):
+  # no angle kit: torque steering only, stock ACM_Status and ACM_SteeringControl are forwarded
+  SAFETY_PARAM = 0
+
+  def setUp(self):
+    self.packer = CANPackerSafety("rivian_primary_actuator")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.rivian, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+  def test_angle_kit_msgs_blocked(self):
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("ACM_SteeringControl", 0, {"ACM_SteeringAngleRequest": 0, "ACM_EacEnabled": 0})))
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("ACM_Status", 0, {"ACM_FeatureStatus": 0})))
+
+  def test_no_steer_req_tolerance(self):
+    # unlike the angle kit's TOI blip, a torque request without the steer request bit is never allowed
+    self.safety.set_controls_allowed(True)
+    for _ in range(100):
+      self.assertTrue(self._tx(self._torque_cmd_msg(0, 1)))
+    self._set_prev_torque(1)
+    self.assertFalse(self._tx(self._torque_cmd_msg(1, 0)))
+
+
+class TestRivianTorqueStockSafety(TestRivianTorqueSafetyBase):
+  TX_MSGS = [[0x120, 0], [0x321, 2], [0x162, 2]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x120,), 2: (0x321, 0x162)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x321, 0x162], 2: [0x120]}
+  LONGITUDINAL = False
+
+  def test_adas_status(self):
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      for interface_status in range(4):
+        values = {"VDM_AdasInterfaceStatus": interface_status}
+        self.assertTrue(self._tx(self.packer.make_can_msg_safety("VDM_AdasSts", 2, values)))
+
+
+class TestRivianTorqueLongitudinalSafety(TestRivianTorqueSafetyBase):
+  # yeetfollow: openpilot longitudinal on the stock harness, VDM_AdasSts is forwarded untouched
+  TX_MSGS = [[0x120, 0], [0x321, 2], [0x160, 0]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x120, 0x160), 2: (0x321,)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x321], 2: [0x120, 0x160]}
+  SAFETY_PARAM = RivianSafetyFlags.LONG_CONTROL
 
 
 class TestRivianIgnition(unittest.TestCase):

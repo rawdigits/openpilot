@@ -174,6 +174,7 @@ else
     openpilot/selfdrive/car/tests/test_rivian_cruise_speed.py \
     openpilot/selfdrive/controls/tests/test_following_distance.py \
     openpilot/selfdrive/controls/tests/test_longcontrol.py \
+    openpilot/selfdrive/controls/tests/test_rivian_angle_kit.py \
     openpilot/selfdrive/test/longitudinal_maneuvers/test_longitudinal.py \
     openpilot/sunnypilot/selfdrive/car/tests/test_custom_cruise.py"
 fi

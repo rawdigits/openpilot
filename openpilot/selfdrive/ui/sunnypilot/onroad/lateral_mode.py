@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import pyray as rl
 
+from opendbc.car.rivian.values import RivianFlags
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 ANGLE_COLOR = rl.Color(0x3a, 0xdb, 0x6d, 255)   # green
@@ -29,7 +30,8 @@ class LateralMode:
     self._frame = sm.frame
 
     cp = ui_state.CP
-    if (cp is None or cp.brand != "rivian" or sm.recv_frame["carControl"] < ui_state.started_frame
+    # only the angle kit has an angle channel to show
+    if (cp is None or cp.brand != "rivian" or not cp.flags & RivianFlags.ANGLE_KIT or sm.recv_frame["carControl"] < ui_state.started_frame
         or not sm["carControl"].latActive):
       self.mode = None
       return
