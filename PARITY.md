@@ -103,3 +103,9 @@ e2e accelerations are combined by taking the minimum, and `should_stop` is ORed 
 this branch, not copied. The xfails use subtests, which can't carry a marker, so strict is emulated as on
 yeetfollow: a known case that passes fails the test.
 
+
+## Guard tests
+
+`openpilot/selfdrive/controls/tests/test_ryan_customizations.py` pins every row above that has code on this base (all but
+the n/a rows 15, 29, 30, 39, 42, 46). Each test names its row. The Rivian rows run with the angle kit (plus the long harness)
+and on the torque fallback. The file runs in the Forgejo prebuilt CI, so a rebase that drops one of these customizations fails CI.
