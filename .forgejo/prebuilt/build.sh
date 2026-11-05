@@ -81,23 +81,34 @@ log "layout: $LAYOUT"
 MODELS_ENV=$(python3 "$HERE/models.py" "$LAYOUT" "$SRC" "$CACHE/models" /data/models /data/openpilot)
 
 # *** AGNOS rootfs ***
+extract_agnos() {  # url sha256 -> prints rootfs path
+  local root=$CACHE/agnos/root-$2
+  if [ ! -f "$root/.complete" ]; then
+    log "extracting AGNOS system image $2" >&2
+    rm -rf "$root" "$CACHE/agnos/system.img"
+    curl -fsSL --retry 3 "$1" | xz -dc -T0 | python3 "$HERE/simg2img.py" - "$CACHE/agnos/system.img"
+    echo "$2  $CACHE/agnos/system.img" | sha256sum -c --quiet || die "AGNOS system image hash mismatch"
+    mkdir -p "$root"
+    /usr/sbin/debugfs -R "rdump / $root" "$CACHE/agnos/system.img" >/dev/null 2>&1 || true
+    rm -f "$CACHE/agnos/system.img"
+    [ -x "$root/usr/local/venv/bin/python3" ] || die "AGNOS rootfs extraction failed"
+  fi
+  touch "$root/.complete"
+  echo "$root"
+}
 for AGNOS_JSON in system/hardware/tici/agnos.json openpilot/common/hardware/comma/agnos.json; do
   [ -f "$SRC/$AGNOS_JSON" ] && break
 done
 read -r SYS_URL SYS_HASH < <(python3 -c 'import json,sys; p=[p for p in json.load(open(sys.argv[1])) if p["name"]=="system"][0]; print(p["url"], p["hash_raw"])' "$SRC/$AGNOS_JSON")
-ROOT=$CACHE/agnos/root-$SYS_HASH
-if [ ! -f "$ROOT/.complete" ]; then
-  log "extracting AGNOS system image $SYS_HASH"
-  rm -rf "$ROOT" "$CACHE/agnos/system.img"
-  curl -fsSL --retry 3 "$SYS_URL" | xz -dc -T0 | python3 "$HERE/simg2img.py" - "$CACHE/agnos/system.img"
-  echo "$SYS_HASH  $CACHE/agnos/system.img" | sha256sum -c --quiet || die "AGNOS system image hash mismatch"
-  mkdir -p "$ROOT"
-  /usr/sbin/debugfs -R "rdump / $ROOT" "$CACHE/agnos/system.img" >/dev/null 2>&1 || true
-  rm -f "$CACHE/agnos/system.img"
-  [ -x "$ROOT/usr/local/venv/bin/python3" ] || die "AGNOS rootfs extraction failed"
-  touch "$ROOT/.complete"
+ROOT=$(extract_agnos "$SYS_URL" "$SYS_HASH")
+# Older AGNOS the bundled updater must run on (automotive/openpilot#6): it is
+# started by the *current* OS's python, before the update is installed.
+OLD_AGNOS_ROOTS=()
+if [ $LAYOUT = sunnypilot ]; then
+  # 11.13 (f3c142702), what the comma 3X was on when #6 was found
+  OLD_AGNOS_ROOTS+=("$(extract_agnos https://commadist.azureedge.net/agnosupdate/system-02a6f40cc305faf703ab8f993a49d720043e4df1c0787d60dcf87eedb9f2ffde.img.xz \
+    02a6f40cc305faf703ab8f993a49d720043e4df1c0787d60dcf87eedb9f2ffde)")
 fi
-touch "$ROOT/.complete"
 # drop rootfs images no branch has used for two weeks
 find "$CACHE/agnos" -maxdepth 1 -name 'root-*' ! -newermt '-14 days' -exec rm -rf {} +
 log "AGNOS $(cat "$ROOT/VERSION")"
@@ -138,6 +149,27 @@ else
   SCONS_ARGS=
 fi
 cd "$OUT"
+
+# *** AGNOS updater ***
+# The updater zipapp is an upstream LFS blob whose wifi_manager imports jeepney,
+# which older AGNOS pythons lack (automotive/openpilot#6). Vendor it, then run
+# the zipapp's imports under each older AGNOS's own python, as the device does.
+if [ $LAYOUT = sunnypilot ]; then
+  UPDATER=openpilot/common/hardware/comma/updater
+  head -c2 "$UPDATER" | grep -q '#!' || die "$UPDATER is not a zipapp (LFS pointer?)"
+  cp "$UPDATER" "$WORK/tmp/updater.upstream"
+  python3 -I "$HERE/updater.py" vendor "$UPDATER" "$SRC/uv.lock" jeepney
+  for OLD_ROOT in "${OLD_AGNOS_ROOTS[@]}"; do
+    log "checking $UPDATER imports on AGNOS $(cat "$OLD_ROOT/VERSION")"
+    if ROOT=$OLD_ROOT run "python3 -I /ci/updater.py check /tmp/updater.upstream" >/dev/null 2>&1; then
+      log "note: upstream $UPDATER no longer needs vendoring on AGNOS $(cat "$OLD_ROOT/VERSION")"
+    fi
+    ROOT=$OLD_ROOT run "python3 -I /ci/updater.py check /data/openpilot/$UPDATER" \
+      || die "$UPDATER does not import on AGNOS $(cat "$OLD_ROOT/VERSION")"
+  done
+  rm -f "$WORK/tmp/updater.upstream"
+fi
+
 export GIT_AUTHOR_NAME="Ryan Huber" GIT_AUTHOR_EMAIL="rhuber@gmail.com"
 export GIT_COMMITTER_NAME="Ryan Huber" GIT_COMMITTER_EMAIL="rhuber@gmail.com"
 git init -q -b "$PREBUILT_BRANCH"
