@@ -327,13 +327,73 @@ class TestRivianBridge(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       repo, data = Path(directory) / "repo.conf", Path(directory) / "data.conf"
       with patch.object(rivian_bridge, "REPO_CONF", repo), patch.object(rivian_bridge, "DATA_CONF", data):
-        self.assertEqual(rivian_bridge._read_bridge_url(), rivian_bridge.DEFAULT_URL)
-        data.write_text("http://data:8082\n")
-        self.assertEqual(rivian_bridge._read_bridge_url(), "http://data:8082")
+        self.assertEqual(rivian_bridge._read_bridge_urls(), list(rivian_bridge.DEFAULT_URLS))
         repo.write_text("http://repo:8082/\n")
-        self.assertEqual(rivian_bridge._read_bridge_url(), "http://repo:8082")
-        repo.write_text("\n")
-        self.assertEqual(rivian_bridge._read_bridge_url(), "http://data:8082")
+        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://repo:8082"])
+        # the device override wins over the shipped repo conf
+        data.write_text("http://data:8082\n")
+        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://data:8082"])
+        data.write_text("\n")
+        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://repo:8082"])
+
+  def test_config_multi_line(self):
+    self.assertEqual(rivian_bridge._parse_bridge_urls(" http://a:1/ \n\n# comment\nhttp://b:2\nhttp://a:1\n"),
+                     ["http://a:1", "http://b:2"])
+    with tempfile.TemporaryDirectory() as directory:
+      data = Path(directory) / "data.conf"
+      data.write_text("http://data-nebula:8082\nhttp://data-lan:8082\n")
+      with patch.object(rivian_bridge, "REPO_CONF", Path(directory) / "missing.conf"), patch.object(rivian_bridge, "DATA_CONF", data):
+        self.assertEqual(RivianBridge(start=False).urls, ["http://data-nebula:8082", "http://data-lan:8082"])
+
+  def test_shipped_config_nebula_then_lan(self):
+    self.assertEqual(rivian_bridge.DEFAULT_URLS, ("http://192.168.4.34:8082", "http://172.28.1.64:8082"))
+    self.assertEqual(rivian_bridge._parse_bridge_urls(rivian_bridge.REPO_CONF.read_text()), list(rivian_bridge.DEFAULT_URLS))
+
+  def poll_urls(self, bridge, up):
+    """One poll; hosts in `up` answer, the rest time out. Returns the URLs requested."""
+    calls = []
+    def urlopen(url, timeout):
+      calls.append(url)
+      if url.removesuffix("/state") not in up:
+        raise TimeoutError
+      return io.BytesIO(json.dumps({"stale": False, "set_speed_ms": 25.}).encode())
+    with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=urlopen):
+      bridge._poll_once()
+    return calls
+
+  def test_failover_to_lan_and_back(self):
+    nebula, lan = rivian_bridge.DEFAULT_URLS
+    bridge = RivianBridge("\n".join(rivian_bridge.DEFAULT_URLS), params=self.params, start=False)
+    with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
+      self.assertEqual(self.poll_urls(bridge, {nebula, lan}), [f"{nebula}/state"])
+      self.assertFalse(bridge.stale)
+      # Nebula goes down: exactly one 1 s request per poll, LAN on the following poll
+      self.assertEqual(self.poll_urls(bridge, {lan}), [f"{nebula}/state"])
+      self.assertTrue(bridge.stale)
+      self.assertEqual(self.poll_urls(bridge, {lan}), [f"{lan}/state"])
+      self.assertFalse(bridge.stale)
+      # sticks to the LAN while it answers, even when Nebula is back
+      for _ in range(5):
+        self.assertEqual(self.poll_urls(bridge, {nebula, lan}), [f"{lan}/state"])
+      # LAN goes down: back to Nebula on the following poll
+      self.assertEqual(self.poll_urls(bridge, {nebula}), [f"{lan}/state"])
+      self.assertEqual(self.poll_urls(bridge, {nebula}), [f"{nebula}/state"])
+      self.assertFalse(bridge.stale)
+      # both down: alternate, one request per poll, stays stale
+      for expected in (nebula, lan, nebula):
+        self.assertEqual(self.poll_urls(bridge, set()), [f"{expected}/state"])
+        self.assertTrue(bridge.stale)
+      self.assertEqual(self.poll_urls(bridge, {nebula, lan}), [f"{lan}/state"])
+    # one log line per switch, none for repeated polls or outages
+    self.assertEqual(len(logs.records), 4)
+    self.assertEqual([r.args[0] for r in logs.records], [nebula, lan, nebula, lan])
+
+  def test_single_url_config(self):
+    bridge = RivianBridge("http://only:8082/", params=self.params, start=False)
+    self.assertEqual(bridge.urls, ["http://only:8082"])
+    for up in (set(), set(), {"http://only:8082"}):
+      self.assertEqual(self.poll_urls(bridge, up), ["http://only:8082/state"])
+      self.assertEqual(bridge.stale, not up)
 
   def test_poll_thread_drops_realtime_before_io(self):
     order = []

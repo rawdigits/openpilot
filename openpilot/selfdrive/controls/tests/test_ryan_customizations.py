@@ -187,20 +187,43 @@ class TestRivianBridge(OpenpilotTestCase):
     self.assertEqual(rivian_bridge.POLL_INTERVAL, 0.3)
     self.poll().assert_called_once_with(f"{self.bridge.url}/state", timeout=1)
 
-  # row 19
+  # row 19: Nebula first, truck LAN fallback, /data override wins, one URL per line
   def test_url_precedence(self):
-    self.assertEqual(rivian_bridge.DEFAULT_URL, "http://172.28.1.64:8082")
+    nebula, lan = "http://192.168.4.34:8082", "http://172.28.1.64:8082"
+    self.assertEqual(rivian_bridge.DEFAULT_URLS, (nebula, lan))
     self.assertEqual(rivian_bridge.DATA_CONF, Path("/data/rivian-bridge.conf"))
     self.assertEqual(rivian_bridge.REPO_CONF, ROOT / "rivian-bridge.conf")
-    self.assertEqual(rivian_bridge.REPO_CONF.read_text().strip(), rivian_bridge.DEFAULT_URL)
+    self.assertEqual(rivian_bridge.REPO_CONF.read_text().split(), [nebula, lan])
     with tempfile.TemporaryDirectory() as d:
       repo, data = Path(d) / "repo.conf", Path(d) / "data.conf"
       with patch.object(rivian_bridge, "REPO_CONF", repo), patch.object(rivian_bridge, "DATA_CONF", data):
-        self.assertEqual(rivian_bridge._read_bridge_url(), rivian_bridge.DEFAULT_URL)
+        self.assertEqual(rivian_bridge._read_bridge_urls(), [nebula, lan])
+        repo.write_text("http://repo:2\nhttp://repo:3\n")
+        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://repo:2", "http://repo:3"])
         data.write_text("http://data:1\n")
-        self.assertEqual(rivian_bridge._read_bridge_url(), "http://data:1")
-        repo.write_text("http://repo:2\n")
-        self.assertEqual(rivian_bridge._read_bridge_url(), "http://repo:2")
+        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://data:1"])
+
+  # row 19: failover one URL per poll, sticks to the last URL that answered
+  def test_url_failover(self):
+    nebula, lan = rivian_bridge.DEFAULT_URLS
+    bridge = RivianBridge(f"{nebula}\n{lan}", params=self.params, start=False)
+    def poll(up):
+      calls = []
+      def urlopen(url, timeout):
+        calls.append(url)
+        if url.removesuffix("/state") not in up:
+          raise TimeoutError
+        return io.BytesIO(json.dumps({"stale": False}).encode())
+      with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=urlopen):
+        bridge._poll_once()
+      return calls
+    self.assertEqual(poll({nebula, lan}), [f"{nebula}/state"])
+    self.assertEqual(poll({lan}), [f"{nebula}/state"])
+    self.assertEqual(poll({lan}), [f"{lan}/state"])
+    self.assertEqual(poll({nebula, lan}), [f"{lan}/state"])
+    self.assertEqual(poll({nebula}), [f"{lan}/state"])
+    self.assertEqual(poll({nebula}), [f"{nebula}/state"])
+    self.assertFalse(bridge.stale)
 
   # row 20: bridge set speed in dash m/s, planner gets the true-speed frame
   def test_set_speed_and_dash_conversion(self):

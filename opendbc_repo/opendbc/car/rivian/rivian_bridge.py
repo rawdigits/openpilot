@@ -12,7 +12,8 @@ from opendbc.car.carlog import carlog
 
 REPO_CONF = Path(__file__).resolve().parents[4] / "rivian-bridge.conf"
 DATA_CONF = Path("/data/rivian-bridge.conf")
-DEFAULT_URL = "http://172.28.1.64:8082"
+# Tried in order: Nebula first, then the truck LAN.
+DEFAULT_URLS = ("http://192.168.4.34:8082", "http://172.28.1.64:8082")
 POLL_INTERVAL = 0.3
 STALE_AFTER = 2.0
 BACKGROUND_CORES = {0, 1, 2, 3}
@@ -35,20 +36,35 @@ def _drop_rt_scheduling_for_this_thread():
     carlog.exception("Unable to move Rivian bridge to background CPUs")
 
 
-def _read_bridge_url():
-  for path in (REPO_CONF, DATA_CONF):
+def _parse_bridge_urls(text):
+  urls = []
+  for line in text.splitlines():
+    url = line.strip().rstrip("/")
+    if url and not url.startswith("#") and url not in urls:
+      urls.append(url)
+  return urls
+
+
+def _read_bridge_urls():
+  # The device override wins over the shipped repo conf. One URL per line.
+  for path in (DATA_CONF, REPO_CONF):
     try:
-      url = Path(path).read_text().strip()
-      if url:
-        return url.rstrip("/")
+      urls = _parse_bridge_urls(Path(path).read_text())
     except OSError:
       continue
-  return DEFAULT_URL
+    if urls:
+      return urls
+  return list(DEFAULT_URLS)
 
 
 class RivianBridge:
   def __init__(self, url=None, *, params=None, start=True):
-    self.url = _read_bridge_url() if url is None else url.rstrip("/")
+    if url is None:
+      self.urls = _read_bridge_urls()
+    else:
+      self.urls = _parse_bridge_urls(url if isinstance(url, str) else "\n".join(url)) or list(DEFAULT_URLS)
+    self._url_index = 0
+    self._last_ok_url = None
     self.state = {}
     self._received_at = -math.inf
     self._lock = threading.Lock()
@@ -61,15 +77,27 @@ class RivianBridge:
     if start:
       self._thread.start()
 
+  @property
+  def url(self):
+    return self.urls[self._url_index]
+
   def _poll_once(self):
+    url = self.url
     try:
-      with urllib.request.urlopen(f"{self.url}/state", timeout=1) as response:
+      with urllib.request.urlopen(f"{url}/state", timeout=1) as response:
         data = json.loads(response.read())
       if not isinstance(data, dict):
         raise ValueError("Bridge state must be an object")
     except Exception:
       # A lost HTTP connection must not leave the last response fresh forever.
       data = {}
+      # One URL per poll, so a dead link costs at most one timeout. The next poll tries the next URL.
+      self._url_index = (self._url_index + 1) % len(self.urls)
+    else:
+      # Stick to the URL that answered. Logged once per switch, not per poll.
+      if url != self._last_ok_url:
+        carlog.warning("Rivian bridge switched to %s (was %s)", url, self._last_ok_url)
+        self._last_ok_url = url
     with self._lock:
       self.state = data
       self._received_at = time.monotonic()
