@@ -37,6 +37,8 @@ REQUIRED = {
 }
 
 
+LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\n"
+
 # VisionBuf allocators in msgq; their marker strings end up in every binary
 # that links visionipc (camerad, encoderd, visionipc_pyx.so, ...).
 VISIONBUF_ALLOCATE = b"_ZN9VisionBuf8allocateEm"
@@ -86,6 +88,11 @@ def main():
     errors.append("tree has uncommitted changes")
 
   files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+  for f in files:
+    if os.path.isfile(f) and not os.path.islink(f) and os.path.getsize(f) < 1024:
+      with open(f, "rb") as fh:
+        if fh.read(len(LFS_POINTER)) == LFS_POINTER:
+          errors.append(f"{f} is an LFS pointer, not the file (LFS pull skipped it?)")
   so = [f for f in files if f.endswith(".so") and "third_party" not in f]
   elf = []
   for f in files:

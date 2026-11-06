@@ -64,8 +64,9 @@ git -C "$SRC" checkout -q "$SHA"
 git -C "$SRC" submodule update -q --init --recursive --depth 1 --jobs 4
 git -C "$SRC" lfs install --local >/dev/null
 # The big (chestnut) model is excluded from releases unless INCLUDE_BIG_MODEL
-# (big_driving_supercombo.onnx, or big_driving_*_tinygrad.pkl on stock xnor).
-git -C "$SRC" lfs pull --exclude='*big_driving_*'
+# (release_files.py drops openpilot/selfdrive/modeld/models/big_*). Other big_*
+# files, e.g. xnor's modeld_v2 warps, ship.
+git -C "$SRC" lfs pull --exclude='*big_driving_supercombo*,openpilot/selfdrive/modeld/models/big_*'
 git -C "$SRC" submodule foreach -q --recursive 'git lfs install --local >/dev/null && git lfs pull'
 
 if [ -f "$SRC/tools/release/release_files.py" ]; then
