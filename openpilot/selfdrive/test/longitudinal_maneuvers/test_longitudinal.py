@@ -10,13 +10,11 @@ from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
 # Known failures from the yeetfollow tuning, see automotive/openpilot#4.
 # Keyed by (e2e, force_decel, title). Subtests can't carry an xfail marker, so
 # strict=True is emulated: a known case that passes fails the test.
+# yeet-angle-tune: the aggressive tune (comfort brake 3.5, jerk factor 0.2)
+# brakes these 20 m/s lead-decel-to-0 at 2 and 3 m/s² cases without a collision
+# (min gap 0.96 m / 0.51 m), so none are left on this branch.
 KNOWN_FAILURE_REASON = "known: yeetfollow tuning, see automotive/openpilot#4"
-KNOWN_FAILURES = {
-  *((e2e, False, title) for e2e in (True, False) for title in (
-    'steady state following a car at 20m/s, then lead decel to 0mph at 2m/s^2',
-    'steady state following a car at 20m/s, then lead decel to 0mph at 3m/s^2',
-  )),
-}
+KNOWN_FAILURES: set[tuple[bool, bool, str]] = set()
 
 
 # TODO: make new FCW tests

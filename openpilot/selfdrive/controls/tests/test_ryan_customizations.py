@@ -89,11 +89,10 @@ class TestLongitudinalTuning(OpenpilotTestCase):
   def test_t_follow(self, personality, t_follow):
     self.assertEqual(long_mpc.get_T_FOLLOW(personality), t_follow)
 
-  # row 9
+  # row 9 (the aggressive jerk factor is the yeet-angle-tune row 47)
   def test_uncustomized_mpc_costs(self):
     self.assertEqual(long_mpc.J_EGO_COST, 5.)
-    self.assertEqual([long_mpc.get_jerk_factor(p) for p in (Personality.aggressive, Personality.standard, Personality.relaxed)],
-                     [0.5, 1.0, 1.0])
+    self.assertEqual([long_mpc.get_jerk_factor(p) for p in (Personality.standard, Personality.relaxed)], [1.0, 1.0])
 
   # row 10
   def test_personality_mapping(self):
@@ -110,11 +109,92 @@ class TestLongitudinalTuning(OpenpilotTestCase):
     self.assertEqual(rows["COMFORT_BRAKE"].strip(), "3.0 m/s²")
     self.assertEqual(rows["STOP_DISTANCE"].strip(), "3.0 m")
 
-  # row 45
+  # row 45: the yeet-angle-tune aggressive tune clears the 4 known cases (row 47)
   def test_known_maneuver_failures(self):
-    titles = ('steady state following a car at 20m/s, then lead decel to 0mph at 2m/s^2',
-              'steady state following a car at 20m/s, then lead decel to 0mph at 3m/s^2')
-    self.assertEqual(test_longitudinal.KNOWN_FAILURES, {(e2e, False, t) for e2e in (True, False) for t in titles})
+    self.assertEqual(test_longitudinal.KNOWN_FAILURES, set())
+
+
+class TestAggressiveTune(OpenpilotTestCase):
+  """yeet-angle-tune (row 47): snappier aggressive following. Standard and relaxed keep the values above."""
+
+  def test_values(self):
+    self.assertEqual(long_mpc.COMFORT_BRAKE_AGGRESSIVE, 3.5)
+    self.assertEqual(long_mpc.JERK_FACTOR_AGGRESSIVE, 0.2)
+    self.assertEqual(longitudinal_planner.A_CRUISE_MAX_VALS_AGGRESSIVE, [2.0, 1.6, 1.2, 0.9])
+    self.assertEqual(longitudinal_planner.J_CRUISE_VALS_AGGRESSIVE, [2.0, 1.6, 1.2, 0.9])
+    self.assertEqual(longitudinal_planner.J_CRUISE_VALS, [1.6, 1.2, 0.8, 0.6])
+
+  def test_personality_selection(self):
+    self.assertEqual([long_mpc.get_comfort_brake(p) for p in (Personality.aggressive, Personality.standard, Personality.relaxed)],
+                     [3.5, 3.0, 3.0])
+    self.assertEqual(long_mpc.get_comfort_brake(), 3.0)
+    self.assertEqual(long_mpc.get_jerk_factor(Personality.aggressive), 0.2)
+    for v, aggressive, other in ((0., 2.0, 1.6), (10., 1.6, 1.2), (25., 1.2, 0.8), (40., 0.9, 0.6), (17.5, 1.4, 1.0)):
+      self.assertAlmostEqual(longitudinal_planner.get_max_accel(v, Personality.aggressive), aggressive)
+      self.assertAlmostEqual(longitudinal_planner.get_cruise_jerk(v, Personality.aggressive), aggressive)
+      for p in (Personality.standard, Personality.relaxed):
+        self.assertAlmostEqual(longitudinal_planner.get_max_accel(v, p), other)
+      self.assertAlmostEqual(longitudinal_planner.get_max_accel(v), other)
+
+  def test_within_accel_limits(self):
+    # openpilot's ACCEL_MAX (ISO 15622 comfort limit) and the Rivian panda limit (rivian.h max_accel 200 = 2.0 m/s²)
+    self.assertEqual((car_interfaces.ACCEL_MIN, car_interfaces.ACCEL_MAX), (-3.5, 2.0))
+    # yeet-angle-brake: the Rivian brakes to -6.5 for a present lead (TestRivianHardBrake), max accel is unchanged
+    self.assertEqual((CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX), (-6.5, 2.0))
+    rivian_h = (ROOT / "opendbc_repo/opendbc/safety/modes/rivian.h").read_text()
+    self.assertIn(".max_accel = 200,", rivian_h)
+    self.assertIn(".min_accel = -650,", rivian_h)
+    self.assertLessEqual(max(longitudinal_planner.A_CRUISE_MAX_VALS_AGGRESSIVE), car_interfaces.ACCEL_MAX)
+    # the MPC must be able to command the comfortable brake it plans around, also at the -3.5 floor
+    # it has without a present lead
+    self.assertLessEqual(long_mpc.COMFORT_BRAKE_AGGRESSIVE, -car_interfaces.ACCEL_MIN)
+
+  @parameterized.expand([(0.,), (10.,), (20.,), (35.,)])
+  def test_steady_state_gap_unchanged(self, v):
+    # the comfort brake terms cancel when pace-matched: same desired gap as with 3.0
+    t_follow = long_mpc.get_T_FOLLOW(Personality.aggressive)
+    cb = long_mpc.get_comfort_brake(Personality.aggressive)
+    gap = long_mpc.get_safe_obstacle_distance(v, t_follow, cb) - long_mpc.get_stopped_equivalence_factor(v, cb)
+    self.assertAlmostEqual(gap, t_follow * v + long_mpc.STOP_DISTANCE)
+    self.assertAlmostEqual(gap, long_mpc.get_safe_obstacle_distance(v, t_follow) - long_mpc.get_stopped_equivalence_factor(v))
+
+  def test_mpc_uses_personality_comfort_brake(self):
+    radar = log.RadarState.new_message()
+    radar.leadOne.present = True
+    radar.leadOne.dRel = 40.
+    radar.leadOne.vLead = 15.
+    radar.leadOne.aLeadTau = 1.5
+    radar.leadTwo = radar.leadOne
+    mpc = long_mpc.LongitudinalMpc()
+    mpc.set_cur_state(20., 0.)
+    for personality, cb in ((Personality.aggressive, 3.5), (Personality.standard, 3.0), (Personality.relaxed, 3.0)):
+      mpc.set_weights(personality=personality)
+      mpc.update(radar, personality=personality)
+      self.assertTrue((mpc.params[:, 6] == cb).all())
+      self.assertEqual(mpc.solution_status, 0)
+
+  def test_cruise_accel_uses_personality(self):
+    CP, _ = rivian_params(True)
+    def cruise_accel(personality, a_prev, v_ego=10.):
+      return longitudinal_planner.get_cruise_accel(False, 30., v_ego, a_prev, 0., CP, 0.05, 2.0, True, personality)
+    # accel limit at 10 m/s: 1.6 aggressive vs 1.2 otherwise
+    self.assertAlmostEqual(cruise_accel(Personality.aggressive, 1.6), 1.6)
+    a = 0.
+    for _ in range(40):
+      a = cruise_accel(Personality.aggressive, a)
+    self.assertAlmostEqual(a, 1.6)
+    self.assertAlmostEqual(cruise_accel(Personality.standard, 1.2), 1.2)
+    self.assertAlmostEqual(cruise_accel(Personality.relaxed, 1.2), 1.2)
+    # jerk limit: 1.6 m/s³ at 10 m/s aggressive vs 1.2 otherwise
+    self.assertAlmostEqual(cruise_accel(Personality.aggressive, 0.), 1.6 * 0.05)
+    self.assertAlmostEqual(cruise_accel(Personality.standard, 0.), 1.2 * 0.05)
+
+  def test_tuning_doc_matches(self):
+    rows = dict(re.findall(r"^\| (\S+(?: \S+)*?) \|[^|]*\| ([^|]+) \|$", (ROOT / "MPC_TUNING.md").read_text(), re.M))
+    self.assertEqual(rows["COMFORT_BRAKE aggressive"].strip(), "3.5 m/s²")
+    self.assertEqual(rows["Jerk factor aggressive"].strip(), "0.2")
+    self.assertEqual(rows["A_CRUISE_MAX_VALS aggressive"].strip(), "[2.0, 1.6, 1.2, 0.9]")
+    self.assertEqual(rows["J_CRUISE_VALS aggressive"].strip(), "[2.0, 1.6, 1.2, 0.9]")
 
 
 @parameterized_class(("angle_kit",), [(True,), (False,)])

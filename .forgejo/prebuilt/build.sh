@@ -237,6 +237,10 @@ else
     openpilot/selfdrive/test/longitudinal_maneuvers/test_longitudinal.py \
     openpilot/sunnypilot/selfdrive/car/tests/test_custom_cruise.py"
 fi
+if [ -f openpilot/selfdrive/test/longitudinal_maneuvers/tune_report.py ]; then
+  # yeet-angle-tune: log the aggressive closing / pull-away scenario metrics
+  run_pc "python3 openpilot/selfdrive/test/longitudinal_maneuvers/tune_report.py"
+fi
 log "tests passed"
 
 # *** strip, as the branch's build_release.sh does ***

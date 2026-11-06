@@ -84,6 +84,7 @@ DM and cruise code is car-agnostic. In the Rivian interface/carstate code it app
 | 44 | Forgejo prebuilt CI (`2d44ca9da`) | exact | `.forgejo/` (`d2a2a3d39`) |
 | 45 | xfail the known tuning failures (`254a18943`) | ported (different case set) | See below |
 | 46 | opendbc `TASK.md` (`a772cd9b`) | n/a | Administrative |
+| 47 | yeet-angle-tune aggressive tune (not on yeetfollow) | new | `long_mpc.py`, `longitudinal_planner.py`; see `MPC_TUNING.md` |
 
 ## Tests (#4)
 
@@ -102,6 +103,9 @@ base's planner differs. It has no MPC cruise obstacle or `CRUISE_MAX_ACCEL`, and
 e2e accelerations are combined by taking the minimum, and `should_stop` is ORed across sources. The xfail set was measured on
 this branch, not copied. The xfails use subtests, which can't carry a marker, so strict is emulated as on
 yeetfollow: a known case that passes fails the test.
+
+On `yeet-angle-tune` (row 47) all 4 pass: min gap 0.96 m (2 m/s²) and 0.51 m (3 m/s²), against
+-0.62 m and -1.47 m before. `KNOWN_FAILURES` is empty there.
 
 
 ## Guard tests
