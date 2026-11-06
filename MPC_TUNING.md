@@ -15,8 +15,9 @@ Implementation: `openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.
 | Rivian stop speed (yeetfollow `vEgoStopping`) | 0.3 m/s | 0.25 m/s |
 | COMFORT_BRAKE aggressive | 2.5 m/s² | 3.5 m/s² |
 | Jerk factor aggressive | 0.5 | 0.2 |
-| A_CRUISE_MAX_VALS aggressive | [1.6, 1.2, 0.8, 0.6] | [2.0, 1.6, 1.2, 0.9] |
-| J_CRUISE_VALS aggressive | [1.6, 1.2, 0.8, 0.6] | [2.0, 1.6, 1.2, 0.9] |
+| J_EGO_COST factor aggressive | 1.0 | 0.5 |
+| A_CRUISE_MAX_VALS aggressive | [1.6, 1.2, 0.8, 0.6] | [2.0, 1.8, 1.4, 1.1] |
+| J_CRUISE_VALS aggressive | [1.6, 1.2, 0.8, 0.6] | [2.0, 1.8, 1.4, 1.1] |
 
 The bridge supplies absolute personality values through the existing
 `LongitudinalPersonality` param. Standard is the base's default. Legacy Rivian
@@ -120,13 +121,14 @@ slower lead and pulled away gently (median 0.87 m/s² at 30 mph, tracked by the 
 - `COMFORT_BRAKE` aggressive 3.5 m/s² (`get_comfort_brake()`, an MPC runtime parameter). The
   ego braking term and the lead's stopped-equivalence term both use it, so it cancels out when
   pace-matched: the steady-state gap stays `T_FOLLOW * v + STOP_DISTANCE`. When closing, the
-  desired distance is shorter, so braking starts later. Capped at the 3.5 m/s² `ACCEL_MIN`
-  (and Rivian panda `min_accel = -350`) so the MPC can always command the braking it plans
-  around. 4.5 braked later still in the sims but plans beyond that limit.
+  desired distance is shorter, so braking starts later. Kept at or below the 3.5 m/s² `ACCEL_MIN`,
+  which is still the MPC's floor without a present lead, so the MPC can always command the
+  braking it plans around. On yeet-angle-brake-tune the Rivian can brake to -6.5 for a present
+  lead, but that doesn't make a higher comfort brake better: see the re-evaluation below.
 - Jerk factor aggressive 0.2 (was 0.5): lets the MPC change accel sooner and spread braking
   out, which trims peak decel. With 3.5 alone the sims add 2 new lead-decel failures; 0.2
   instead clears the 4 known ones.
-- `A_CRUISE_MAX_VALS` / `J_CRUISE_VALS` aggressive [2.0, 1.6, 1.2, 0.9]: the cruise accel and
+- `A_CRUISE_MAX_VALS` / `J_CRUISE_VALS` aggressive were [2.0, 1.6, 1.2, 0.9] on yeet-angle-tune (now [2.0, 1.8, 1.4, 1.1]): the cruise accel and
   jerk limits that cap pull-away. 2.0 m/s² is `ACCEL_MAX` (ISO 15622) and the Rivian panda
   limit (`rivian.h` `max_accel = 200`).
 
@@ -154,3 +156,52 @@ output is identical to yeet-angle. Gap is (dRel - 3 m) / vEgo, as in the drive a
 
 The maneuver suite also passes the 4 known #4 failures (20 m/s lead decel to 0 at 2 and 3 m/s²,
 acc and e2e) with min gap 0.96 m and 0.51 m, against collisions before. No vehicle validation yet.
+
+## yeet-angle-brake-tune: hard braking + aggressive tune, more pull-away
+
+yeet-angle-brake (`a44ab30a3`, -6.5 m/s² for a present lead) with the yeet-angle-tune aggressive tune (`de7882112`).
+Ryan (2026-11-06, on yeet-angle-brake-prebuilt): on aggressive it doesn't close the gap hard enough once it can
+accelerate again. Aggressive only, standard and relaxed are unchanged (identical `tune_report.py` output and maneuver
+results to yeet-angle-brake):
+
+- `A_CRUISE_MAX_VALS` / `J_CRUISE_VALS` aggressive [2.0, 1.8, 1.4, 1.1] (yeet-angle-tune [2.0, 1.6, 1.2, 0.9]). Still
+  within `ACCEL_MAX` 2.0 and the Rivian panda `max_accel = 200`, neither changed. Below 20 m/s the planner's 1.7 m/s²
+  total-accel cap (`_A_TOTAL_MAX_V`) binds before the 1.8 at 10 m/s.
+- MPC jerk cost (`J_EGO_COST`) aggressive x0.5 on top of the 0.2 jerk factor (`J_EGO_FACTOR_AGGRESSIVE`, 5 * 0.2 * 0.5
+  = 0.5). `A_CHANGE_COST` and the MPC `a_max` (`ACCEL_MAX`) are unchanged.
+
+What binds: when the lead pulls away hard (2 m/s² by +10 m/s) the cruise accel source is the min 50-100% of the time,
+so the cruise table (and below 20 m/s the 1.7 total-accel cap) limits pull-away. When the lead speeds up by 3 m/s and
+the gap has to re-close, the cruise source is never the min (0% of the time): the MPC's own plan is, at ~1.1 m/s² peak
+against a cruise limit of 1.25-1.7 and an MPC `a_max` of 2.0. Its jerk and a-change costs are what hold it back, so
+raising the table alone doesn't change re-closing at all (12.95 / 12.8 / 11.65 s, as yeet-angle-tune). Halving the
+jerk cost re-closes 1.6-2.7 s sooner. Halving `A_CHANGE_COST` instead was slower (12.85 / 12.3 / 10.65 s) and stopped
+worse; lowering the jerk factor to 0.1 (both costs) was faster still but is a bigger step than asked.
+
+`COMFORT_BRAKE` aggressive stays 3.5 m/s². Raising it (sims at 4.0, 4.5, 5.0) re-closes slower at 30 m/s (9.7 / 10.1 /
+10.3 s vs 8.95) and brakes later for a hard-stopping lead (min gap 30 m/s, lead -6: -0.81 / -1.37 / -1.88 m vs -0.27).
+The -6.5 lead braking doesn't make the MPC plan with more comfort brake; it only lets it brake harder when it's late.
+3.0 would stop better still, but takes back the later braking when closing that yeet-angle-tune is for.
+
+Offline results, Rivian R1 CarParams, maneuver plant (tracks the command exactly), aggressive. Pull-away: settled at
+0.6 s, lead accelerates at 2 m/s² by +10 m/s, mean accel over the next 6 s. Re-close: lead +3 m/s at 1.5 m/s², time
+until the gap is back within 0.05 s of 0.6 s. Hard stop: settled at 0.6 s, lead brakes to 0 at the given rate, min
+gap (negative is a collision in the plant). Steady gap at 10 / 20 / 30 m/s is the same as yeet-angle `b1da1d9c0` for
+every personality (aggressive 9.0 / 15.0 / 21.0 m, standard 14.0 / 25.0 / 36.0 m, relaxed 21.0 / 39.0 / 57.0 m).
+
+| Aggressive | b1da1d9c0 | a44ab30a3 (brake) | de7882112 (tune) | yeet-angle-brake-tune |
+|---|---|---|---|---|
+| pull-away mean accel 10 / 20 / 30 m/s (m/s²) | 0.96 / 0.77 / 0.64 | 0.96 / 0.77 / 0.64 | 1.26 / 1.09 / 0.94 | 1.38 / 1.22 / 1.08 |
+| re-close after lead +3 m/s, 10 / 20 / 30 m/s (s) | 16.0 / 17.15 / 18.65 | 16.0 / 17.15 / 18.65 | 12.95 / 12.8 / 11.65 | 11.3 / 10.7 / 8.95 |
+| stop 20 m/s, lead -3 (min gap m, FCW) | -2.39, FCW | -2.19, FCW | -0.04, FCW | 0.84 |
+| stop 20 m/s, lead -5 | -12.12, FCW | -2.57, FCW | -9.72, FCW | 0.66 |
+| stop 30 m/s, lead -4 | -20.43, FCW | -5.25, FCW | -16.41, FCW | 0.01, FCW |
+| stop 30 m/s, lead -6 | -44.5, FCW | -6.09, FCW | -41.45, FCW | -0.27, FCW |
+| stop 35 m/s, lead -6.5 | -69.57, FCW | -9.43, FCW | -66.23, FCW | -1.96, FCW |
+
+No FCW in any pull-away, re-close, steady or `tune_report.py` scenario on any tree. Standard and relaxed hard stops
+are the same as a44ab30a3. `tune_report.py` aggressive pull-away (accel 5-10 s, de7882112 → now): 1.07 → 1.11,
+1.18 → 1.29, 0.71 → 0.73 m/s², final gap 0.74 → 0.67, 0.71 → 0.67, 0.67 → 0.65 s; the closing scenarios brake at
+most 0.15 s later with the same min gap ±0.6 m. The maneuver suite passes with `KNOWN_FAILURES` empty, as on
+yeet-angle-tune. `TestRivianHardBrake` now checks the -6.5 floor with an 8 m/s² lead stop: at 6 m/s² this tune brakes
+early enough to peak at -6.32 (min gap +0.92 m vs -0.04 m on the plain merge). No vehicle validation yet.

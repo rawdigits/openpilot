@@ -40,6 +40,9 @@ J_EGO_COST = 5.
 A_CHANGE_COST = 100.
 DANGER_ZONE_COST = 60.
 JERK_FACTOR_AGGRESSIVE = 0.2
+# yeet-angle-brake-tune: the jerk cost (not the cruise table) is what holds back re-closing
+# on a lead that pulls away, so aggressive halves it on top of the jerk factor.
+J_EGO_FACTOR_AGGRESSIVE = 0.5
 CRASH_DISTANCE = .25
 LEAD_DANGER_FACTOR = 0.85
 LIMIT_COST = 1e6
@@ -71,6 +74,9 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
+
+def get_j_ego_factor(personality=log.LongitudinalPersonality.standard):
+  return J_EGO_FACTOR_AGGRESSIVE if personality==log.LongitudinalPersonality.aggressive else 1.0
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.relaxed:
@@ -282,7 +288,8 @@ class LongitudinalMpc:
   def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard):
     jerk_factor = get_jerk_factor(personality)
     a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0
-    cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, jerk_factor * J_EGO_COST]
+    j_ego_cost = jerk_factor * get_j_ego_factor(personality) * J_EGO_COST
+    cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, j_ego_cost]
     constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
     self.set_cost_weights(cost_weights, constraint_cost_weights)
 

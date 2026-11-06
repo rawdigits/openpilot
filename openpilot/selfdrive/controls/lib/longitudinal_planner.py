@@ -22,10 +22,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
 # yeet-angle-tune: aggressive pulls away harder behind a lead that speeds up.
 # Within ACCEL_MAX (2.0, ISO 15622 and the Rivian panda limit).
-A_CRUISE_MAX_VALS_AGGRESSIVE = [2.0, 1.6, 1.2, 0.9]
+A_CRUISE_MAX_VALS_AGGRESSIVE = [2.0, 1.8, 1.4, 1.1]
 A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
-J_CRUISE_VALS_AGGRESSIVE = [2.0, 1.6, 1.2, 0.9]
+J_CRUISE_VALS_AGGRESSIVE = [2.0, 1.8, 1.4, 1.1]
 A_CRUISE_MIN = -1.2
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 ALLOW_THROTTLE_THRESHOLD = 0.4

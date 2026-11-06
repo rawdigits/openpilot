@@ -85,6 +85,7 @@ DM and cruise code is car-agnostic. In the Rivian interface/carstate code it app
 | 45 | xfail the known tuning failures (`254a18943`) | ported (different case set) | See below |
 | 46 | opendbc `TASK.md` (`a772cd9b`) | n/a | Administrative |
 | 47 | yeet-angle-tune aggressive tune (not on yeetfollow) | new | `long_mpc.py`, `longitudinal_planner.py`; see `MPC_TUNING.md` |
+| 48 | yeet-angle-brake-tune: row 47 on yeet-angle-brake, aggressive pull-away tables [2.0, 1.8, 1.4, 1.1] and jerk cost x0.5 (not on yeetfollow) | new | `long_mpc.py`, `longitudinal_planner.py`; see `MPC_TUNING.md` |
 
 ## Tests (#4)
 

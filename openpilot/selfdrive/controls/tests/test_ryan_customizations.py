@@ -120,16 +120,22 @@ class TestAggressiveTune(OpenpilotTestCase):
   def test_values(self):
     self.assertEqual(long_mpc.COMFORT_BRAKE_AGGRESSIVE, 3.5)
     self.assertEqual(long_mpc.JERK_FACTOR_AGGRESSIVE, 0.2)
-    self.assertEqual(longitudinal_planner.A_CRUISE_MAX_VALS_AGGRESSIVE, [2.0, 1.6, 1.2, 0.9])
-    self.assertEqual(longitudinal_planner.J_CRUISE_VALS_AGGRESSIVE, [2.0, 1.6, 1.2, 0.9])
+    # yeet-angle-brake-tune: a notch more pull-away, and half the MPC jerk cost
+    self.assertEqual(longitudinal_planner.A_CRUISE_MAX_VALS_AGGRESSIVE, [2.0, 1.8, 1.4, 1.1])
+    self.assertEqual(longitudinal_planner.J_CRUISE_VALS_AGGRESSIVE, [2.0, 1.8, 1.4, 1.1])
+    self.assertEqual(longitudinal_planner.A_CRUISE_MAX_VALS, [1.6, 1.2, 0.8, 0.6])
     self.assertEqual(longitudinal_planner.J_CRUISE_VALS, [1.6, 1.2, 0.8, 0.6])
+    self.assertEqual(long_mpc.J_EGO_FACTOR_AGGRESSIVE, 0.5)
+    self.assertEqual((long_mpc.J_EGO_COST, long_mpc.A_CHANGE_COST), (5., 100.))
 
   def test_personality_selection(self):
     self.assertEqual([long_mpc.get_comfort_brake(p) for p in (Personality.aggressive, Personality.standard, Personality.relaxed)],
                      [3.5, 3.0, 3.0])
     self.assertEqual(long_mpc.get_comfort_brake(), 3.0)
     self.assertEqual(long_mpc.get_jerk_factor(Personality.aggressive), 0.2)
-    for v, aggressive, other in ((0., 2.0, 1.6), (10., 1.6, 1.2), (25., 1.2, 0.8), (40., 0.9, 0.6), (17.5, 1.4, 1.0)):
+    self.assertEqual([long_mpc.get_j_ego_factor(p) for p in (Personality.aggressive, Personality.standard, Personality.relaxed)],
+                     [0.5, 1.0, 1.0])
+    for v, aggressive, other in ((0., 2.0, 1.6), (10., 1.8, 1.2), (25., 1.4, 0.8), (40., 1.1, 0.6), (17.5, 1.6, 1.0)):
       self.assertAlmostEqual(longitudinal_planner.get_max_accel(v, Personality.aggressive), aggressive)
       self.assertAlmostEqual(longitudinal_planner.get_cruise_jerk(v, Personality.aggressive), aggressive)
       for p in (Personality.standard, Personality.relaxed):
@@ -177,24 +183,38 @@ class TestAggressiveTune(OpenpilotTestCase):
     CP, _ = rivian_params(True)
     def cruise_accel(personality, a_prev, v_ego=10.):
       return longitudinal_planner.get_cruise_accel(False, 30., v_ego, a_prev, 0., CP, 0.05, 2.0, True, personality)
-    # accel limit at 10 m/s: 1.6 aggressive vs 1.2 otherwise
-    self.assertAlmostEqual(cruise_accel(Personality.aggressive, 1.6), 1.6)
-    a = 0.
-    for _ in range(40):
-      a = cruise_accel(Personality.aggressive, a)
-    self.assertAlmostEqual(a, 1.6)
+    # accel limit at 10 m/s: 1.8 aggressive vs 1.2 otherwise, but the 1.7 total-accel cap (_A_TOTAL_MAX_V below 20 m/s)
+    # binds aggressive there even when driving straight; at 25 m/s the table binds (1.4)
+    self.assertAlmostEqual(longitudinal_planner.get_max_accel(10., Personality.aggressive), 1.8)
+    for v_ego, limit in ((10., 1.7), (25., 1.4)):
+      a = 0.
+      for _ in range(60):
+        a = cruise_accel(Personality.aggressive, a, v_ego)
+      self.assertAlmostEqual(a, limit)
     self.assertAlmostEqual(cruise_accel(Personality.standard, 1.2), 1.2)
     self.assertAlmostEqual(cruise_accel(Personality.relaxed, 1.2), 1.2)
-    # jerk limit: 1.6 m/s³ at 10 m/s aggressive vs 1.2 otherwise
-    self.assertAlmostEqual(cruise_accel(Personality.aggressive, 0.), 1.6 * 0.05)
+    # jerk limit: 1.8 m/s³ at 10 m/s aggressive vs 1.2 otherwise
+    self.assertAlmostEqual(cruise_accel(Personality.aggressive, 0.), 1.8 * 0.05)
     self.assertAlmostEqual(cruise_accel(Personality.standard, 0.), 1.2 * 0.05)
+
+  def test_mpc_jerk_cost_weights(self):
+    # [obstacle, x, v, a, a-change, jerk]: aggressive jerk cost 0.2 * 0.5 * 5, a-change cost 0.2 * 100
+    mpc = long_mpc.LongitudinalMpc()
+    for personality, a_change, j_ego in ((Personality.aggressive, 20., 0.5), (Personality.standard, 100., 5.), (Personality.relaxed, 100., 5.)):
+      with patch.object(mpc, "set_cost_weights") as set_cost_weights:
+        mpc.set_weights(personality=personality)
+      weights = set_cost_weights.call_args.args[0]
+      self.assertEqual(weights[0], long_mpc.X_EGO_OBSTACLE_COST)
+      self.assertAlmostEqual(weights[4], a_change)
+      self.assertAlmostEqual(weights[5], j_ego)
 
   def test_tuning_doc_matches(self):
     rows = dict(re.findall(r"^\| (\S+(?: \S+)*?) \|[^|]*\| ([^|]+) \|$", (ROOT / "MPC_TUNING.md").read_text(), re.M))
     self.assertEqual(rows["COMFORT_BRAKE aggressive"].strip(), "3.5 m/s²")
     self.assertEqual(rows["Jerk factor aggressive"].strip(), "0.2")
-    self.assertEqual(rows["A_CRUISE_MAX_VALS aggressive"].strip(), "[2.0, 1.6, 1.2, 0.9]")
-    self.assertEqual(rows["J_CRUISE_VALS aggressive"].strip(), "[2.0, 1.6, 1.2, 0.9]")
+    self.assertEqual(rows["J_EGO_COST factor aggressive"].strip(), "0.5")
+    self.assertEqual(rows["A_CRUISE_MAX_VALS aggressive"].strip(), "[2.0, 1.8, 1.4, 1.1]")
+    self.assertEqual(rows["J_CRUISE_VALS aggressive"].strip(), "[2.0, 1.8, 1.4, 1.1]")
 
 
 @parameterized_class(("angle_kit",), [(True,), (False,)])
@@ -483,15 +503,16 @@ class TestRivianHardBrake(OpenpilotTestCase):
     self.assertEqual(long_mpc.COMFORT_BRAKE, 3.0)
 
   def test_hard_lead_brake(self):
-    # 30 m/s, lead 30 m ahead brakes at 6 m/s^2: the MPC goes past -3.5 for the lead, down to -6.5 and no further
-    out = run_plant(self.CP, self.CP_SP, 8., 30., 30., [0., 1., 6.], [30., 30., 0.])
+    # 30 m/s, lead 30 m ahead brakes at 8 m/s^2: the MPC goes past -3.5 for the lead, down to -6.5 and no further
+    # (at 6 m/s^2 the aggressive tune, yeet-angle-brake-tune, starts braking early enough to peak at -6.3)
+    out = run_plant(self.CP, self.CP_SP, 8., 30., 30., [0., 1., 4.75], [30., 30., 0.])
     accels = [a for a, _ in out]
     self.assertAlmostEqual(min(accels), -6.5, places=3)
     self.assertTrue(all(src in long_mpc.MPC_SOURCES for a, src in out if a < ACCEL_MIN))
     # other brands keep -3.5 in the same maneuver
     honda = self.CP.copy()
     honda.brand = "honda"
-    self.assertGreaterEqual(min(a for a, _ in run_plant(honda, self.CP_SP, 8., 30., 30., [0., 1., 6.], [30., 30., 0.])), ACCEL_MIN)
+    self.assertGreaterEqual(min(a for a, _ in run_plant(honda, self.CP_SP, 8., 30., 30., [0., 1., 4.75], [30., 30., 0.])), ACCEL_MIN)
 
   def test_no_hard_brake_without_lead(self):
     # cruise drop and force-decel-like slowdowns stay on A_CRUISE_MIN, the MPC without a lead stays on ACCEL_MIN
@@ -510,7 +531,7 @@ class TestRivianHardBrake(OpenpilotTestCase):
   def test_e2e_does_not_cap_lead_braking(self):
     # experimental mode asking for more than the MPC (from 2 s, while it brakes hard for the lead)
     # must not cap the MPC's lead braking at -3.5
-    out = run_plant(self.CP, self.CP_SP, 8., 30., 30., [0., 1., 6.], [30., 30., 0.], e2e=True, desired_accel=-9., desired_accel_t=2.)
+    out = run_plant(self.CP, self.CP_SP, 8., 30., 30., [0., 1., 4.75], [30., 30., 0.], e2e=True, desired_accel=-9., desired_accel_t=2.)
     self.assertAlmostEqual(min(a for a, _ in out), -6.5, places=3)
     self.assertTrue(all(src in long_mpc.MPC_SOURCES for a, src in out if a < ACCEL_MIN))
 
