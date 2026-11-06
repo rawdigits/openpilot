@@ -242,6 +242,7 @@ class LongitudinalMpc:
     self.solution_status = 0
     # timers
     self.solve_time = 0.0
+    self.a_min = ACCEL_MIN
     self.x0 = np.zeros(X_DIM)
     self.set_weights()
 
@@ -284,7 +285,7 @@ class LongitudinalMpc:
     lead_xv = np.column_stack((x_lead_traj, v_lead_traj))
     return lead_xv
 
-  def process_lead(self, lead):
+  def process_lead(self, lead, a_min=ACCEL_MIN):
     v_ego = self.x0[1]
     if lead is not None and lead.present:
       x_lead = lead.dRel
@@ -300,18 +301,22 @@ class LongitudinalMpc:
 
     # MPC will not converge if immediate crash is expected
     # Clip lead distance to what is still possible to brake for
-    min_x_lead = MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-ACCEL_MIN * 2)
+    min_x_lead = MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-a_min * 2)
     x_lead = np.clip(x_lead, min_x_lead, 1e8)
     v_lead = np.clip(v_lead, 0.0, 1e8)
     a_lead = np.clip(a_lead, -10., 5.)
     lead_xv = self.extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau)
     return lead_xv
 
-  def update(self, radarstate, personality=log.LongitudinalPersonality.standard):
+  def update(self, radarstate, personality=log.LongitudinalPersonality.standard, lead_accel_min=ACCEL_MIN):
     t_follow = get_T_FOLLOW(personality)
 
-    lead_xv_0 = self.process_lead(radarstate.leadOne)
-    lead_xv_1 = self.process_lead(radarstate.leadTwo)
+    # braking past ACCEL_MIN (lead_accel_min, per car) is only allowed for a present lead
+    leads = (radarstate.leadOne, radarstate.leadTwo)
+    a_min = lead_accel_min if any(lead.present for lead in leads) else ACCEL_MIN
+
+    lead_xv_0 = self.process_lead(radarstate.leadOne, a_min)
+    lead_xv_1 = self.process_lead(radarstate.leadTwo, a_min)
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
@@ -320,14 +325,17 @@ class LongitudinalMpc:
     lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
-    self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
+    source_idx = np.argmin(x_obstacles[0])
+    self.source = MPC_SOURCES[source_idx]
+    # the planner's lower clip on the MPC output, past ACCEL_MIN only when the lead it follows is real
+    self.a_min = a_min if leads[source_idx].present else ACCEL_MIN
 
     self.yref[:,:] = 0.0
     for i in range(N):
       self.solver.set(i, "yref", self.yref[i])
     self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])
 
-    self.params[:,0] = ACCEL_MIN
+    self.params[:,0] = a_min
     self.params[:,1] = ACCEL_MAX
     self.params[:,2] = np.min(x_obstacles, axis=1)
     self.params[:,3] = np.copy(self.a_prev)

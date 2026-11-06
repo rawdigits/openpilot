@@ -8,6 +8,7 @@ from openpilot.selfdrive.locationd.helpers import Pose
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from openpilot.selfdrive.controls.lib.drive_helpers import get_lead_accel_min
 
 MIN_EXCESSIVE_ACTUATION_COUNT = int(0.25 / DT_CTRL)
 MIN_LATERAL_ENGAGE_BUFFER = int(1 / DT_CTRL)
@@ -19,7 +20,9 @@ class ExcessiveActuationType(StrEnum):
 
 
 class ExcessiveActuationCheck:
-  def __init__(self):
+  def __init__(self, CP=None):
+    # same margin past the car's hard-braking limit as past ACCEL_MIN, ACCEL_MIN * 2 unless the car brakes harder for a lead
+    self._accel_min_excessive = (get_lead_accel_min(CP) if CP is not None else ACCEL_MIN) + ACCEL_MIN
     self._excessive_counter = 0
     self._engaged_counter = 0
 
@@ -27,7 +30,7 @@ class ExcessiveActuationCheck:
     # CS.aEgo can be noisy to bumps in the road, transitioning from standstill, losing traction, etc.
     # longitudinal
     accel_calibrated = calibrated_pose.acceleration.x
-    excessive_long_actuation = sm['carControl'].longActive and (accel_calibrated > ACCEL_MAX * 2 or accel_calibrated < ACCEL_MIN * 2)
+    excessive_long_actuation = sm['carControl'].longActive and (accel_calibrated > ACCEL_MAX * 2 or accel_calibrated < self._accel_min_excessive)
 
     # lateral
     yaw_rate = calibrated_pose.angular_velocity.yaw

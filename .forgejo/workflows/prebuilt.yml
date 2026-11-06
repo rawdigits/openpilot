@@ -5,7 +5,7 @@ name: prebuilt
 # <branch>-prebuilt. See .forgejo/prebuilt/build.sh.
 on:
   push:
-    branches: [yeetfollow, yeet-angle, xnor-rx-master]
+    branches: [yeetfollow, yeet-angle, xnor-rx-master, yeet-angle-brake]
   workflow_dispatch:
 
 concurrency:

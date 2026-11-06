@@ -37,6 +37,9 @@ class TestRivianCommonSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeri
   DRIVER_TORQUE_ALLOWANCE = 100
   DRIVER_TORQUE_FACTOR = 2
 
+  # hard braking for a lead (yeet-angle-brake)
+  MIN_ACCEL = -6.5
+
   cnt_speed = 0
   cnt_speed_2 = 0
   cnt_angle_cmd = 0
@@ -87,6 +90,17 @@ class TestRivianCommonSafetyBase(common.CarSafetyTest, common.DriverTorqueSteeri
   def _accel_msg(self, accel: float):
     values = {"ACM_AccelerationRequest": accel}
     return self.packer.make_can_msg_safety("ACM_longitudinalRequest", 0, values)
+
+  def test_hard_brake_limit(self):
+    # -6.5 m/s^2 and everything between it and the old -3.5 limit is allowed, one step past it is not
+    self.assertEqual(CarControllerParams.ACCEL_MIN, self.MIN_ACCEL)
+    self.safety.set_controls_allowed(True)
+    for accel in (-3.5, -3.51, -5.0, -6.49, -6.5):
+      self.assertEqual(self.LONGITUDINAL, self._tx(self._accel_msg(accel)), accel)
+    for accel in (-6.51, -7.0, -10.24):
+      self.assertFalse(self._tx(self._accel_msg(accel)), accel)
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._accel_msg(-6.5)))
 
   def test_wheel_touch(self):
     # For hiding hold wheel alert on engage

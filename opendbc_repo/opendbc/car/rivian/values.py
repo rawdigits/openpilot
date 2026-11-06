@@ -151,7 +151,9 @@ class CarControllerParams:
     MAX_ANGLE_RATE=2.5,  # deg/10ms frame
   )
 
-  ACCEL_MIN = -3.5  # m/s^2
+  # hard braking for a lead, ~0.66 g. The planner only goes past opendbc's -3.5 when the MPC brakes for a
+  # present lead (drive_helpers.get_lead_accel_min), cruise and comfort braking are unchanged
+  ACCEL_MIN = -6.5  # m/s^2
   ACCEL_MAX = 2.0  # m/s^2
 
   def __init__(self, CP):

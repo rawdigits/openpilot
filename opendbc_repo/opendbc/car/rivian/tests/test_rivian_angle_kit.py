@@ -5,13 +5,14 @@ from unittest.mock import patch
 
 import numpy as np
 
+from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.car_helpers import get_car
 from opendbc.car.rivian.carcontroller import MAX_STEERING_ANGLE
 from opendbc.car.rivian.rivian_bridge import RivianBridge
-from opendbc.car.rivian.values import CAR, RivianFlags, RivianSafetyFlags
+from opendbc.car.rivian.values import CAR, CarControllerParams, RivianFlags, RivianSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
 
 ANGLE_KIT_ADDR = 0x1310
@@ -169,6 +170,38 @@ class TestRivianControllerSafety(unittest.TestCase):
     self.assertTrue({0x100, 0x110, 0x120}.issubset(addrs))
     self.assertTrue(CI.CC.erc.angle_active)
     self.assertTrue(all(a.torqueOutputCan == 0 for a, _ in sent))
+
+  def test_hard_brake_reaches_can(self):
+    # yeet-angle-brake: -6.5 m/s^2 is encoded in ACM_longitudinalRequest and passes panda safety,
+    # anything below is clipped to it, on both long paths (kit + long harness, torque fallback)
+    self.assertEqual(CarControllerParams.ACCEL_MIN, -6.5)
+    for angle_kit in (True, False):
+      with self.subTest(angle_kit=angle_kit):
+        CI = startup(angle_kit=angle_kit, long_kit=angle_kit, alpha_long=angle_kit)
+        self.assertTrue(CI.CP.openpilotLongitudinalControl)
+        self.assertEqual(CI.get_pid_accel_limits(CI.CP, CI.CP_SP, 30., 30.), (-6.5, 2.0))
+        self.safety.set_safety_hooks(structs.CarParams.SafetyModel.rivian, CI.CP.safetyConfigs[0].safetyParam)
+        self.safety.init_tests()
+        self.safety.set_controls_allowed(True)
+        CI.CS.out.cruiseState.enabled = True
+        CI.CS.out.vEgoRaw = CI.CS.out.vEgo = 35.
+        CI.CS.acm_lka_hba_cmd = CI.can_parsers[Bus.cam].vl["ACM_lkaHbaCmd"]
+        CI.CS.sccm_wheel_touch = CI.can_parsers[Bus.pt].vl["SCCM_WheelTouch"]
+        CI.CS.vdm_adas_status = []
+        parser = CANParser("rivian_primary_actuator", [("ACM_longitudinalRequest", float("nan"))], 0)
+        for accel, expected in ((-3.5, -3.5), (-5.0, -5.0), (-6.5, -6.5), (-9.0, -6.5)):
+          CC = structs.CarControl(enabled=True, longActive=True)
+          CC.actuators.accel = accel
+          self.frame += 1
+          self.safety.set_timer(self.frame * 10000)
+          _, can_sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+          long_msgs = [m for m in can_sends if m[0] == 0x160]
+          self.assertEqual(len(long_msgs), 1)
+          addr, dat, bus = long_msgs[0]
+          self.assertTrue(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), accel)
+          parser.update([(self.frame * 10_000_000, [(addr, dat, 0)])])
+          self.assertAlmostEqual(parser.vl["ACM_longitudinalRequest"]["ACM_AccelerationRequest"], expected, places=2)
+          self.assertEqual(parser.vl["ACM_longitudinalRequest"]["ACM_longInterfaceEnable"], 1)
 
   def test_torque_only_blocks_angle_msgs(self):
     # safety without the kit rejects the kit's messages even if the controller sent them

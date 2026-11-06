@@ -1,4 +1,6 @@
 import numpy as np
+from opendbc.car.interfaces import ACCEL_MIN
+from opendbc.car.rivian.values import CarControllerParams as RivianCarControllerParams
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 
@@ -21,6 +23,14 @@ STOP_SPEED_BRAND = {"rivian": 0.25}
 
 def get_stop_speed(CP) -> float:
   return STOP_SPEED_BRAND.get(CP.brand, STOP_SPEED)
+
+# Hard braking past ACCEL_MIN, only while the MPC brakes for a present lead (see MPC_TUNING.md).
+# Cruise (A_CRUISE_MIN), e2e and every other brand keep ACCEL_MIN.
+LEAD_ACCEL_MIN_BRAND = {"rivian": RivianCarControllerParams.ACCEL_MIN}
+
+
+def get_lead_accel_min(CP) -> float:
+  return LEAD_ACCEL_MIN_BRAND.get(CP.brand, ACCEL_MIN)
 
 def should_stop(v_ego: float, a_target: float, stop_speed: float = STOP_SPEED) -> bool:
   return bool(v_ego < stop_speed and a_target < 0.1)

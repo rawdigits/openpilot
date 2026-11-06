@@ -15,6 +15,8 @@ import threading
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car import interfaces as car_interfaces
 from opendbc.car.common.conversions import Conversions as CV
@@ -25,6 +27,7 @@ from opendbc.car.rivian.ext_controller import TOI_MAX_ANGLE_DEG
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.rivian_bridge import RivianBridge
 from opendbc.car.rivian.values import CAR, CarControllerParams, RivianFlags
+from opendbc.car.interfaces import ACCEL_MIN
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.rivian import carstate_ext
 from openpilot.cereal import log
@@ -36,6 +39,8 @@ from openpilot.selfdrive.car import cruise
 from openpilot.selfdrive.controls.lib import drive_helpers, longitudinal_planner
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
 from openpilot.selfdrive.monitoring.policy import DRIVER_MONITOR_SETTINGS
+from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
+from openpilot.selfdrive.test.longitudinal_maneuvers.plant import Plant
 from openpilot.selfdrive.test.longitudinal_maneuvers import test_longitudinal
 from openpilot.sunnypilot.mads import helpers as mads_helpers
 from openpilot.sunnypilot.selfdrive.car import cruise_ext
@@ -351,6 +356,89 @@ class TestRivianBridge(OpenpilotTestCase):
     self.poll(stale=True)
     self.parsers[Bus.alt].vl["WheelButtons_Fwd"]["RightButton_Scroll"] = 2
     self.assertEqual([b.type for b in self.update().buttonEvents], ["gapAdjustCruise"])
+
+
+def run_plant(CP, CP_SP, secs, speed, distance_lead, lead_bp, lead_v, e2e=False, lead=True, cruise=50., desired_accel=None,
+              desired_accel_t=0.):
+  """Drive the real planner in the maneuver plant, returns (accel, planner source) per step."""
+  plant = Plant(lead_relevancy=lead, speed=speed, distance_lead=distance_lead, e2e=e2e)
+  plant.planner = planner = longitudinal_planner.LongitudinalPlanner(CP, CP_SP, init_v=speed)
+  if desired_accel is not None:
+    update = planner.update
+    def update_with_model_accel(sm):
+      if plant.current_time >= desired_accel_t:
+        sm['modelV2'].action.desiredAcceleration = desired_accel
+      update(sm)
+    planner.update = update_with_model_accel
+  out = []
+  while plant.current_time < secs:
+    plant.step(float(np.interp(plant.current_time, lead_bp, lead_v)), 1.0, cruise)
+    out.append((planner.output_a_target, planner.mpc.source))
+  return out
+
+
+@parameterized_class(("angle_kit",), [(True,), (False,)])
+class TestRivianHardBrake(OpenpilotTestCase):
+  # yeet-angle-brake: -6.5 m/s^2 (~0.66 g) only while the MPC brakes for a present lead
+  angle_kit: bool
+
+  def setUp(self):
+    super().setUp()
+    self.CP, self.CP_SP = rivian_params(self.angle_kit)
+    self.assertTrue(self.CP.openpilotLongitudinalControl)
+
+  def test_limits(self):
+    self.assertEqual(ACCEL_MIN, -3.5)
+    self.assertEqual(CarControllerParams.ACCEL_MIN, -6.5)
+    self.assertEqual(drive_helpers.get_lead_accel_min(self.CP), -6.5)
+    self.assertEqual(drive_helpers.get_lead_accel_min(structs.CarParams(brand="honda")), ACCEL_MIN)
+    self.assertEqual(CarInterface.get_pid_accel_limits(self.CP, self.CP_SP, 30., 30.), (-6.5, 2.0))
+    self.assertEqual(longitudinal_planner.LongitudinalPlanner(self.CP, self.CP_SP).lead_accel_min, -6.5)
+    src = (ROOT / "opendbc_repo/opendbc/safety/modes/rivian.h").read_text()
+    limits = re.search(r"RIVIAN_LONG_LIMITS = \{(.*?)\n  \};", src, re.S).group(1)
+    self.assertIn(".min_accel = -650,", limits)
+    self.assertIn(".max_accel = 200,", limits)
+    # cruise and comfort braking stay
+    self.assertEqual(longitudinal_planner.A_CRUISE_MIN, -1.2)
+    self.assertEqual(long_mpc.COMFORT_BRAKE, 3.0)
+
+  def test_hard_lead_brake(self):
+    # 30 m/s, lead 30 m ahead brakes at 6 m/s^2: the MPC goes past -3.5 for the lead, down to -6.5 and no further
+    out = run_plant(self.CP, self.CP_SP, 8., 30., 30., [0., 1., 6.], [30., 30., 0.])
+    accels = [a for a, _ in out]
+    self.assertAlmostEqual(min(accels), -6.5, places=3)
+    self.assertTrue(all(src in long_mpc.MPC_SOURCES for a, src in out if a < ACCEL_MIN))
+    # other brands keep -3.5 in the same maneuver
+    honda = self.CP.copy()
+    honda.brand = "honda"
+    self.assertGreaterEqual(min(a for a, _ in run_plant(honda, self.CP_SP, 8., 30., 30., [0., 1., 6.], [30., 30., 0.])), ACCEL_MIN)
+
+  def test_no_hard_brake_without_lead(self):
+    # cruise drop and force-decel-like slowdowns stay on A_CRUISE_MIN, the MPC without a lead stays on ACCEL_MIN
+    out = run_plant(self.CP, self.CP_SP, 5., 30., 200., [0., 5.], [0., 0.], lead=False, cruise=0.)
+    self.assertGreaterEqual(min(a for a, _ in out), longitudinal_planner.A_CRUISE_MIN - 1e-6)
+    planner = longitudinal_planner.LongitudinalPlanner(self.CP, self.CP_SP)
+    self.assertEqual(planner.mpc.a_min, ACCEL_MIN)
+
+  def test_e2e_model_accel_not_extended(self):
+    # experimental mode: a model asking for -9 is clipped at -3.5, with or without a (far) lead
+    for lead in (False, True):
+      out = run_plant(self.CP, self.CP_SP, 3., 30., 150., [0., 3.], [30., 30.], e2e=True, lead=lead, desired_accel=-9.)
+      self.assertAlmostEqual(min(a for a, _ in out), ACCEL_MIN, places=6)
+      self.assertEqual(out[-1][1], log.LongitudinalPlan.LongitudinalPlanSource.e2e)
+
+  def test_e2e_does_not_cap_lead_braking(self):
+    # experimental mode asking for more than the MPC (from 2 s, while it brakes hard for the lead)
+    # must not cap the MPC's lead braking at -3.5
+    out = run_plant(self.CP, self.CP_SP, 8., 30., 30., [0., 1., 6.], [30., 30., 0.], e2e=True, desired_accel=-9., desired_accel_t=2.)
+    self.assertAlmostEqual(min(a for a, _ in out), -6.5, places=3)
+    self.assertTrue(all(src in long_mpc.MPC_SOURCES for a, src in out if a < ACCEL_MIN))
+
+  def test_excessive_actuation_margin(self):
+    # same 3.5 m/s^2 margin past the car's limit as stock (-7 for -3.5): -10 for the Rivian, other brands unchanged
+    self.assertEqual(ExcessiveActuationCheck(self.CP)._accel_min_excessive, -10.)
+    self.assertEqual(ExcessiveActuationCheck(structs.CarParams(brand="honda"))._accel_min_excessive, ACCEL_MIN * 2)
+    self.assertEqual(ExcessiveActuationCheck()._accel_min_excessive, ACCEL_MIN * 2)
 
 
 class TestCruiseAndSteering(OpenpilotTestCase):
