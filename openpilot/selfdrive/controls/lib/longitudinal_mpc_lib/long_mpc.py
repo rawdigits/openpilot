@@ -243,6 +243,7 @@ class LongitudinalMpc:
     # timers
     self.solve_time = 0.0
     self.a_min = ACCEL_MIN
+    self.lead_crash = False
     self.x0 = np.zeros(X_DIM)
     self.set_weights()
 
@@ -343,6 +344,9 @@ class LongitudinalMpc:
     self.params[:,5] = LEAD_DANGER_FACTOR
 
     self.run()
+    # the plan runs into a present lead (at its real distance, before the min_x_lead clip), see the planner's hard braking
+    self.lead_crash = any(np.any(self.extrapolate_lead(lead.dRel, lead.vLead, lead.aLeadK, lead.aLeadTau)[:,0] - self.x_sol[:,0] < CRASH_DISTANCE)
+                          for lead in leads if lead.present)
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and
             radarstate.leadOne.modelProb > 0.9):
       self.crash_cnt += 1

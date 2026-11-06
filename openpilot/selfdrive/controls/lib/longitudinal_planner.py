@@ -11,6 +11,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import MPC_SOURCES
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, get_lead_accel_min, get_stop_speed, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -24,6 +25,14 @@ A_CRUISE_MIN = -1.2
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 ALLOW_THROTTLE_THRESHOLD = 0.4
 MIN_ALLOW_THROTTLE_SPEED = 2.5
+
+# Hard braking for a lead past ACCEL_MIN (yeet-angle-brake, see MPC_TUNING.md): the stock MPC (ACCEL_MIN) always runs and
+# is used unless its plan is cap-limited, at ACCEL_MIN within the first HARD_BRAKE_T s or running into a present lead.
+# Then the hard MPC (lead_accel_min) is used until the stock plan is not cap-limited for HARD_BRAKE_EXIT_T s and the planner
+# output is back above ACCEL_MIN.
+HARD_BRAKE_T = 1.0
+HARD_BRAKE_CAP_MARGIN = 0.05
+HARD_BRAKE_EXIT_T = 1.0
 
 # Lookup table for turns
 _A_TOTAL_MAX_V = [1.7, 3.2]
@@ -65,6 +74,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.allow_throttle = True
     self.stop_speed = get_stop_speed(CP)
     self.lead_accel_min = get_lead_accel_min(CP)
+    # only for cars that brake harder than ACCEL_MIN for a lead
+    self.mpc_hard = LongitudinalMpc(dt=dt) if self.lead_accel_min < ACCEL_MIN else None
+    self.hard_brake = False
+    self.hard_brake_exit_t = 0.0
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -119,11 +132,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
     self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality, lead_accel_min=self.lead_accel_min)
+    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
+    mpc = self.update_hard_brake(sm, prev_accel_constraint, reset_state)
 
-    self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
-    self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
-    self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
+    self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.v_solution)
+    self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.a_solution)
+    self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], mpc.j_solution)
 
     # TODO counter is only needed because radar is glitchy, remove once radar is gone
     self.fcw = self.mpc.crash_cnt > 2 and not sm['carState'].standstill
@@ -147,18 +161,43 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                      accel_coast, self.allow_throttle)
     cruise_should_stop = should_stop(v_ego, self.a_cruise, self.stop_speed)
 
-    # each source is clipped to its own floor before taking the min: only the MPC braking
-    # for a present lead goes past ACCEL_MIN (mpc.a_min), cruise and e2e stay at ACCEL_MIN
-    candidates = [(max(output_a_target_mpc, self.mpc.a_min), self.mpc.source, output_should_stop_mpc),
-                  (max(self.a_cruise, ACCEL_MIN), LongitudinalPlanSource.cruise, cruise_should_stop)]
+    # each source is clipped to its own floor before taking the min: only the hard MPC braking for a present
+    # lead goes past ACCEL_MIN (mpc.a_min), cruise and e2e stay at ACCEL_MIN. Ties at the floor go to the
+    # lowest unclipped source, as with a single ACCEL_MIN clip after the min.
+    candidates = [(output_a_target_mpc, mpc.a_min, mpc.source, output_should_stop_mpc),
+                  (self.a_cruise, ACCEL_MIN, LongitudinalPlanSource.cruise, cruise_should_stop)]
     if is_e2e:
-      candidates.append((max(output_a_target_e2e, ACCEL_MIN), LongitudinalPlanSource.e2e, output_should_stop_e2e))
+      candidates.append((output_a_target_e2e, ACCEL_MIN, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
-    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    self.output_a_target = np.clip(output_a_target, self.mpc.a_min, ACCEL_MAX)
+    a_floor_min = min(candidates, key=lambda c: (max(c[0], c[1]), c[0]))
+    output_a_target, a_floor, self.mpc.source = max(a_floor_min[0], a_floor_min[1]), a_floor_min[1], a_floor_min[2]
+    self.output_should_stop = any(c[3] for c in candidates)
+    self.output_a_target = np.clip(output_a_target, a_floor, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+  def update_hard_brake(self, sm, prev_accel_constraint, reset_state):
+    """Runs the hard MPC next to the stock one and returns the MPC whose plan is used this cycle."""
+    if self.mpc_hard is None:
+      return self.mpc
+    personality = sm['selfdriveState'].personality
+    self.mpc_hard.set_weights(prev_accel_constraint, personality=personality)
+    self.mpc_hard.set_cur_state(self.v_desired_filter.x, self.output_a_target)
+    self.mpc_hard.update(sm['radarState'], personality=personality, lead_accel_min=self.lead_accel_min)
+
+    a_plan_min = np.min(self.mpc.a_solution[T_IDXS_MPC <= HARD_BRAKE_T])
+    cap_limited = self.mpc.source in MPC_SOURCES and (a_plan_min <= ACCEL_MIN + HARD_BRAKE_CAP_MARGIN or self.mpc.lead_crash)
+    hard_available = self.mpc_hard.a_min < ACCEL_MIN
+    if reset_state or not hard_available:
+      self.hard_brake = False
+    elif cap_limited:
+      self.hard_brake = True
+      self.hard_brake_exit_t = 0.0
+    elif self.hard_brake:
+      self.hard_brake_exit_t += self.dt
+      if self.hard_brake_exit_t >= HARD_BRAKE_EXIT_T and self.output_a_target > ACCEL_MIN:
+        self.hard_brake = False
+    return self.mpc_hard if self.hard_brake else self.mpc
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
