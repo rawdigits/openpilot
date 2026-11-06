@@ -1,13 +1,16 @@
-"""yeet-angle-brake: following and closing must be exactly yeet-angle's (b1da1d9c0), only cap-limited braking for a lead
-goes past -3.5 (down to -6.5). See MPC_TUNING.md.
+"""yeet-angle-brake-tune: following and closing must be exactly the tuned planner without hard braking (aggressive:
+yeet-angle-tune de7882112 plus 7538ea628's tune, standard and relaxed: yeet-angle b1da1d9c0), only cap-limited braking for
+a lead goes past -3.5 (down to -6.5). See MPC_TUNING.md.
 
-hard_brake_parity.json holds b1da1d9c0's planner output (Rivian, kit path) for every scenario below, sampled every
-REF_DECIMATION steps, and a44ab30a3's hard-stop results (the first -6.5 build). Regenerate the b1da1d9c0 part by copying
-this file into a b1da1d9c0 tree and running `python test_hard_brake_parity.py ref`, the a44ab30a3 part with `hard` there.
+hard_brake_parity.json holds the planner output (Rivian, kit path) of the trees in REFS, sampled every REF_DECIMATION
+steps, and the hard-stop results of the -6.5 builds. Regenerate a part by copying this file into that tree and running
+`python test_hard_brake_parity.py KEY` there (see REFS; "tune" is de7882112 with 7538ea628's long_mpc.py and
+longitudinal_planner.py changes applied).
 """
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -18,6 +21,7 @@ from opendbc.car.rivian.values import CAR
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib import longitudinal_planner
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
 from openpilot.selfdrive.test.longitudinal_maneuvers.plant import Plant
 
 REF_FILE = Path(__file__).with_name("hard_brake_parity.json")
@@ -54,6 +58,22 @@ def scenarios():
 SCENARIOS = scenarios()
 NORMAL = [(k,) for k, s in SCENARIOS.items() if not s[6]]
 CAP_LIMITED = [(k,) for k, s in SCENARIOS.items() if s[6]]
+AGGRESSIVE = [k for k, s in SCENARIOS.items() if s[0] == PERSONALITIES["aggressive"]]
+
+# key -> (tree, scenarios, planner output or hard-stop results)
+REFS = {
+  "b1da1d9c0": ("yeet-angle", list(SCENARIOS), "output"),
+  "tune": ("de7882112 + 7538ea628's tune, no hard braking", AGGRESSIVE, "output"),
+  "a44ab30a3": ("first -6.5 build", [k for k, in CAP_LIMITED], "hard"),
+  "a9920129c": ("yeet-angle-brake, -6.5 only when cap-limited", [k for k, in CAP_LIMITED], "hard"),
+  "7538ea628": ("yeet-angle-brake-tune on a44ab30a3", [k for k, in CAP_LIMITED], "hard"),
+}
+TUNE_STOP_TOL = 0.7  # m, hard-stop min gap vs 7538ea628 (hard braking starts when the stock plan is cap-limited, not on the first cycle)
+
+
+def normal_ref(ref, name):
+  """The tuned planner without hard braking: the aggressive tune, b1da1d9c0 for standard and relaxed."""
+  return ref["tune"][name] if name in ref["tune"] else ref["b1da1d9c0"][name]
 
 
 def rivian_params():
@@ -93,44 +113,69 @@ class TestHardBrakeParity(OpenpilotTestCase):
     cls.ref = json.loads(REF_FILE.read_text())
 
   def test_scenarios_recorded(self):
-    self.assertEqual(set(self.ref["b1da1d9c0"]), set(SCENARIOS))
-    self.assertEqual(set(self.ref["a44ab30a3"]), {k for k, in CAP_LIMITED})
+    self.assertEqual(set(self.ref), set(REFS))
+    for key, (_, names, _) in REFS.items():
+      self.assertEqual(set(self.ref[key]), set(names), key)
 
   @parameterized.expand(NORMAL)
-  def test_normal_following_is_yeet_angle(self, name):
-    ref = self.ref["b1da1d9c0"][name]
+  def test_normal_following_is_tuned_planner(self, name):
+    ref = normal_ref(self.ref, name)
     accel, steady_gap, _, hard = simulate(name)
-    # the hard MPC is never used and the output equals b1da1d9c0's
+    # the hard MPC is never used and the output equals the tuned planner's without hard braking
     self.assertFalse(any(hard))
     np.testing.assert_allclose(accel[::REF_DECIMATION], ref["accel"], rtol=0, atol=ACCEL_TOL)
     self.assertAlmostEqual(steady_gap, ref["steady_gap"], delta=GAP_TOL)
-    # every step: the same planner without the hard MPC (b1da1d9c0's planner)
+    # every step: the same planner without the hard MPC, bit for bit
     accel_stock, steady_gap_stock, _, _ = simulate(name, hard_brake=False)
-    np.testing.assert_allclose(accel, accel_stock, rtol=0, atol=ACCEL_TOL)
-    self.assertAlmostEqual(steady_gap, steady_gap_stock, delta=GAP_TOL)
+    np.testing.assert_array_equal(accel, accel_stock)
+    self.assertEqual(steady_gap, steady_gap_stock)
+
+  @parameterized.expand([(pn,) for pn in PERSONALITIES])
+  def test_hard_mpc_uses_the_tune(self, pn):
+    # the hard plan is the tuned plan with the -6.5 bound: both MPCs get the same personality cost weights
+    # (jerk factor, jerk cost) and t_follow / comfort brake every cycle
+    p, secs, speed, dist, bp, lead_v, _ = SCENARIOS[f"{pn} lead brakes -6 from 30, 30 m"]
+    CP, CP_SP = rivian_params()
+    plant = Plant(lead_relevancy=True, speed=speed, distance_lead=dist, personality=p)
+    plant.planner = planner = longitudinal_planner.LongitudinalPlanner(CP, CP_SP, init_v=speed)
+    weights = {id(planner.mpc): [], id(planner.mpc_hard): []}
+    set_cost_weights = LongitudinalMpc.set_cost_weights
+    def record(mpc, cost_weights, constraint_cost_weights):
+      weights[id(mpc)].append((list(cost_weights), list(constraint_cost_weights)))
+      return set_cost_weights(mpc, cost_weights, constraint_cost_weights)
+    with patch.object(LongitudinalMpc, "set_cost_weights", autospec=True, side_effect=record):
+      while plant.current_time < secs:
+        plant.step(float(np.interp(plant.current_time, bp, lead_v)), 1.0, 50.)
+        np.testing.assert_array_equal(planner.mpc_hard.params[:, 4:7], planner.mpc.params[:, 4:7])
+    self.assertTrue(len(weights[id(planner.mpc)]) > 100)
+    self.assertEqual(weights[id(planner.mpc_hard)], weights[id(planner.mpc)])
 
   @parameterized.expand(CAP_LIMITED)
   def test_cap_limited_brakes_harder(self, name):
-    ref, ref_hard = self.ref["b1da1d9c0"][name], self.ref["a44ab30a3"][name]
+    ref, ref_hard = normal_ref(self.ref, name), self.ref["a44ab30a3"][name]
     accel, _, min_gap, hard = simulate(name)
-    self.assertLessEqual(min(ref["accel"]), ACCEL_MIN + 0.1)  # b1da1d9c0 is at the cap here
+    self.assertLessEqual(min(ref["accel"]), ACCEL_MIN + 0.1)  # the planner without hard braking is at the cap here
     self.assertTrue(any(hard))
     self.assertGreaterEqual(accel.min(), -6.5 - 1e-6)
     self.assertLess(accel.min(), ACCEL_MIN)
     # at least as good as a44ab30a3: no closer to the lead, and much better than b1da1d9c0
     self.assertGreaterEqual(min_gap, ref_hard["min_gap"] - 0.1)
     self.assertGreater(min_gap, ref["min_gap"])
+    # never closer than yeet-angle-brake a9920129c (min gaps are recorded to 1 mm), at most TUNE_STOP_TOL closer than 7538ea628
+    self.assertGreaterEqual(min_gap, self.ref["a9920129c"][name]["min_gap"] - 1e-3)
+    self.assertGreaterEqual(min_gap, self.ref["7538ea628"][name]["min_gap"] - TUNE_STOP_TOL)
     # at most two switches (into hard braking and back), no chatter
     self.assertLessEqual(int(np.sum(np.diff(np.array(hard, int)) != 0)), 2)
 
 
 if __name__ == "__main__":
-  # record a reference from the tree this runs in: `ref` for b1da1d9c0, `hard` for a44ab30a3
-  key, names = {"ref": ("b1da1d9c0", SCENARIOS), "hard": ("a44ab30a3", [k for k, in CAP_LIMITED])}[sys.argv[1]]
+  # record a reference from the tree this runs in, KEY from REFS
+  key = sys.argv[1]
+  _, names, kind = REFS[key]
   data = json.loads(REF_FILE.read_text()) if REF_FILE.exists() else {}
   data[key] = {}
   for n in names:
     accel, steady_gap, min_gap, _ = simulate(n)
     data[key][n] = ({"accel": [round(float(a), 4) for a in accel[::REF_DECIMATION]], "steady_gap": round(steady_gap, 4),
-                     "min_gap": round(min_gap, 3)} if key == "b1da1d9c0" else {"min_gap": round(min_gap, 3), "min_accel": round(float(accel.min()), 4)})
-  REF_FILE.write_text(json.dumps(data, indent=1) + "\n")
+                     "min_gap": round(min_gap, 3)} if kind == "output" else {"min_gap": round(min_gap, 3), "min_accel": round(float(accel.min()), 4)})
+  REF_FILE.write_text(json.dumps({k: data[k] for k in REFS if k in data}, indent=1) + "\n")

@@ -97,7 +97,8 @@ In cases that are cap-limited only later in the approach, the new planner starts
 a44ab30a3's, and never shorter than b1da1d9c0's.
 
 Guard tests: `test_hard_brake_parity` (every non-cap-limited scenario matches b1da1d9c0 within 0.02 m/s² and a 0.05 s gap,
-cap-limited ones at least as good as a44ab30a3, reference in `hard_brake_parity.json`), `test_ryan_customizations.TestRivianHardBrake` (planner, both Rivian paths), `test_rivian_angle_kit.
+aggressive the yeet-angle-brake-tune tune instead, see below; cap-limited ones at least as good as a44ab30a3, reference in
+`hard_brake_parity.json`), `test_ryan_customizations.TestRivianHardBrake` (planner, both Rivian paths), `test_rivian_angle_kit.
 test_hard_brake_reaches_can` (CarController → CAN → panda for -6.5) and `safety/tests/test_rivian.py` (`MIN_ACCEL = -6.5`,
 `test_hard_brake_limit`).
 
@@ -159,7 +160,9 @@ acc and e2e) with min gap 0.96 m and 0.51 m, against collisions before. No vehic
 
 ## yeet-angle-brake-tune: hard braking + aggressive tune, more pull-away
 
-yeet-angle-brake (`a44ab30a3`, -6.5 m/s² for a present lead) with the yeet-angle-tune aggressive tune (`de7882112`).
+yeet-angle-brake (-6.5 m/s² for a present lead) with the yeet-angle-tune aggressive tune (`de7882112`). First built on
+`a44ab30a3` (`7538ea628`), now on `a9920129c` (see "On a9920129c" below; the tables before that are from the
+a44ab30a3 build).
 Ryan (2026-11-06, on yeet-angle-brake-prebuilt): on aggressive it doesn't close the gap hard enough once it can
 accelerate again. Aggressive only, standard and relaxed are unchanged (identical `tune_report.py` output and maneuver
 results to yeet-angle-brake):
@@ -205,3 +208,63 @@ are the same as a44ab30a3. `tune_report.py` aggressive pull-away (accel 5-10 s, 
 most 0.15 s later with the same min gap ±0.6 m. The maneuver suite passes with `KNOWN_FAILURES` empty, as on
 yeet-angle-tune. `TestRivianHardBrake` now checks the -6.5 floor with an 8 m/s² lead stop: at 6 m/s² this tune brakes
 early enough to peak at -6.32 (min gap +0.92 m vs -0.04 m on the plain merge). No vehicle validation yet.
+
+### On a9920129c (hard MPC only while cap-limited)
+
+`a9920129c` replaced a44ab30a3's single -6.5 MPC with the stock MPC deciding and a hard MPC used only while the stock plan
+is cap-limited (above). The tune is rebased onto it unchanged: the personality values (comfort brake, jerk factor, jerk
+cost factor) live in `LongitudinalMpc.set_weights` / `update`, and the planner passes the same personality to both MPCs,
+so the hard plan is the tuned plan with the -6.5 bound. The cap-limited switching is a9920129c's, untouched.
+
+`test_hard_brake_parity` now checks, for every non-cap-limited scenario, that the hard MPC is never used and the output
+is the tuned planner without hard braking: aggressive the recorded `tune` reference (`de7882112` with 7538ea628's
+`long_mpc.py` / `longitudinal_planner.py` changes), standard and relaxed `b1da1d9c0` (both within 0.02 m/s² sampled, and
+bit for bit against the same planner without the hard MPC; measured: identical to the references). Cap-limited ones stay
+at least as good as a44ab30a3 and are now also never closer than a9920129c and at most 0.7 m closer than 7538ea628
+(measured: within 0.04 m of 7538ea628). `test_hard_mpc_uses_the_tune` checks both MPCs get the same cost weights and
+t_follow / comfort brake every cycle. All references were regenerated from those trees with the test's `__main__`; the
+b1da1d9c0 and a44ab30a3 ones came out identical to a9920129c's.
+
+Maneuver plant, Rivian R1 CarParams (pull-away, re-close, steady and "stop" rows as in the table above, the other hard
+stops are the `test_hard_brake_parity` cap-limited scenarios, closing ones start 80 m behind; min gap below 0 is contact):
+
+| Scenario | b1da1d9c0 | a9920129c | 7538ea628 | now |
+|---|---|---|---|---|
+| aggressive pull-away mean accel 10/20/30 (m/s²) | 0.96 / 0.77 / 0.64 | 0.96 / 0.77 / 0.64 | 1.38 / 1.22 / 1.08 | 1.38 / 1.22 / 1.08 |
+| aggressive re-close after lead +3, 10/20/30 (s) | 16.0 / 17.15 / 18.65 | 16.0 / 17.15 / 18.65 | 11.3 / 10.7 / 8.95 | 11.3 / 10.7 / 8.95 |
+| aggressive steady gap 10/20/30 (m) | 9.0 / 15.0 / 21.0 | 9.0 / 15.0 / 21.0 | 9.0 / 15.0 / 21.0 | 9.0 / 15.0 / 21.0 |
+| aggressive stop 20@3.0 (min gap m, peak decel) | -2.39, -3.47, FCW | -2.19, -3.81, FCW | 0.84, -3.62 | 0.84, -3.62 |
+| aggressive stop 20@5.0 (min gap m, peak decel) | -12.12, -3.50, FCW | -2.57, -5.84, FCW | 0.66, -5.57 | 0.66, -5.57, FCW |
+| aggressive stop 30@4.0 (min gap m, peak decel) | -20.43, -3.50, FCW | -5.25, -4.83, FCW | 0.01, -4.80, FCW | 0.01, -4.80, FCW |
+| aggressive stop 30@6.0 (min gap m, peak decel) | -44.50, -3.50, FCW | -6.09, -6.50, FCW | -0.27, -6.45, FCW | -0.27, -6.45, FCW |
+| aggressive stop 35@6.5 (min gap m, peak decel) | -69.57, -3.50, FCW | -9.43, -6.50, FCW | -1.96, -6.50, FCW | -1.96, -6.50, FCW |
+| aggressive lead brakes -6 from 30, 30 m (min gap m, min a) | -39.01, -3.50 | -2.89, -6.50 | 0.92, -6.32 | 0.92, -6.32 |
+| aggressive 35 m/s, lead 25 at 24 m (min gap m, min a) | 4.06, -3.42 | 7.52, -4.34 | 10.81, -5.23 | 10.77, -5.25 |
+| aggressive lead brakes -4 from 25, 1s gap (min gap m, min a) | -11.13, -3.50 | -2.11, -5.14 | 1.04, -4.73 | 1.04, -4.73 |
+| aggressive stopped car at 30 m/s, 70 m (min gap m, min a) | -59.23, -3.50 | -3.01, -6.50 | -1.04, -6.50 | -1.04, -6.50 |
+| aggressive closing 5 m/s at 30 (min gap m, min a) | 18.07, -0.32 | 18.07, -0.32 | 18.03, -0.40 | 18.03, -0.40 |
+| aggressive closing 8 m/s at 30 (min gap m, min a) | 16.22, -0.96 | 16.22, -0.96 | 16.21, -0.93 | 16.21, -0.93 |
+| aggressive closing 5 m/s at 35 (min gap m, min a) | 21.19, -0.39 | 21.19, -0.39 | 21.09, -0.36 | 21.09, -0.36 |
+| aggressive closing 8 m/s at 35 (min gap m, min a) | 19.28, -1.15 | 19.28, -1.15 | 19.24, -1.19 | 19.24, -1.19 |
+| standard pull-away mean accel 10/20/30 (m/s²) | 0.92 / 0.75 / 0.62 | 0.92 / 0.75 / 0.62 | 0.92 / 0.75 / 0.62 | 0.92 / 0.75 / 0.62 |
+| standard re-close after lead +3, 10/20/30 (s) | 17.2 / 17.95 / 18.2 | 17.2 / 17.95 / 18.2 | 17.2 / 17.95 / 18.2 | 17.2 / 17.95 / 18.2 |
+| standard steady gap 10/20/30 (m) | 14.0 / 25.0 / 36.0 | 14.0 / 25.0 / 36.0 | 14.0 / 25.0 / 36.0 | 14.0 / 25.0 / 36.0 |
+| standard stop 20@3.0 (min gap m, peak decel) | -0.57, -3.48, FCW | -0.54, -3.56, FCW | -0.54, -3.56, FCW | -0.54, -3.56, FCW |
+| standard stop 20@5.0 (min gap m, peak decel) | -6.36, -3.50, FCW | -0.71, -4.95, FCW | -0.71, -4.95, FCW | -0.71, -4.95, FCW |
+| standard stop 30@4.0 (min gap m, peak decel) | -12.93, -3.50, FCW | -2.06, -4.80, FCW | -2.06, -4.80, FCW | -2.06, -4.80, FCW |
+| standard stop 30@6.0 (min gap m, peak decel) | -34.52, -3.50, FCW | -2.19, -6.40, FCW | -2.19, -6.40, FCW | -2.19, -6.40, FCW |
+| standard stop 35@6.5 (min gap m, peak decel) | -57.45, -3.50, FCW | -3.33, -6.50, FCW | -3.33, -6.50, FCW | -3.33, -6.50, FCW |
+| standard lead brakes -6 from 30, 30 m (min gap m, min a) | -36.97, -3.50 | -3.93, -6.49 | -3.93, -6.49 | -3.93, -6.49 |
+| standard 35 m/s, lead 25 at 24 m (min gap m, min a) | 5.71, -3.49 | 8.51, -4.31 | 8.54, -4.31 | 8.51, -4.31 |
+| standard lead brakes -4 from 25, 1s gap (min gap m, min a) | -8.63, -3.50 | -2.47, -4.71 | -2.47, -4.71 | -2.47, -4.71 |
+| standard stopped car at 30 m/s, 70 m (min gap m, min a) | -59.75, -3.50 | -4.61, -6.50 | -4.61, -6.50 | -4.61, -6.50 |
+| standard closing 5 m/s at 30 (min gap m, min a) | 30.56, -0.47 | 30.56, -0.47 | 30.56, -0.47 | 30.56, -0.47 |
+| standard closing 8 m/s at 30 (min gap m, min a) | 27.22, -1.12 | 27.22, -1.12 | 27.22, -1.12 | 27.22, -1.12 |
+| standard closing 5 m/s at 35 (min gap m, min a) | 36.14, -0.62 | 36.14, -0.62 | 36.14, -0.62 | 36.14, -0.62 |
+| standard closing 8 m/s at 35 (min gap m, min a) | 32.75, -1.31 | 32.75, -1.31 | 32.75, -1.31 | 32.75, -1.31 |
+
+Relaxed matches standard in the same way (identical across a9920129c, 7538ea628 and now). Steady following, pull-away,
+re-close and closing are identical to 7538ea628; the hard stops are equal or within 0.04 m (35 m/s, lead 25 m/s at 24 m:
+10.77 vs 10.81 m aggressive, 8.51 vs 8.54 standard, as a9920129c vs a44ab30a3). FCW comes from the stock MPC since
+a9920129c, which still plans to -3.5, so it can show in hard stops where 7538ea628 had none (aggressive stop 20 m/s,
+lead -5, min gap +0.66 m on both).
