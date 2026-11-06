@@ -63,8 +63,9 @@ git -C "$SRC" fetch -q --depth 1 "$REPO_URL" "$SHA" 2>/dev/null || git -C "$SRC"
 git -C "$SRC" checkout -q "$SHA"
 git -C "$SRC" submodule update -q --init --recursive --depth 1 --jobs 4
 git -C "$SRC" lfs install --local >/dev/null
-# The big (chestnut) model is excluded from releases unless INCLUDE_BIG_MODEL.
-git -C "$SRC" lfs pull --exclude='*big_driving_supercombo*'
+# The big (chestnut) model is excluded from releases unless INCLUDE_BIG_MODEL
+# (big_driving_supercombo.onnx, or big_driving_*_tinygrad.pkl on stock xnor).
+git -C "$SRC" lfs pull --exclude='*big_driving_*'
 git -C "$SRC" submodule foreach -q --recursive 'git lfs install --local >/dev/null && git lfs pull'
 
 if [ -f "$SRC/tools/release/release_files.py" ]; then
@@ -108,6 +109,11 @@ if [ $LAYOUT = sunnypilot ]; then
   # 11.13 (f3c142702), what the comma 3X was on when #6 was found
   OLD_AGNOS_ROOTS+=("$(extract_agnos https://commadist.azureedge.net/agnosupdate/system-02a6f40cc305faf703ab8f993a49d720043e4df1c0787d60dcf87eedb9f2ffde.img.xz \
     02a6f40cc305faf703ab8f993a49d720043e4df1c0787d60dcf87eedb9f2ffde)")
+  # 19.7 (yeet-angle), what the comma runs before switching to a 19.9 branch
+  AGNOS_19_7=3c271e2b3d20d2f0a8bf6555a1319f3efb12845490967d6151195174a01e912f
+  if [ "$SYS_HASH" != $AGNOS_19_7 ]; then
+    OLD_AGNOS_ROOTS+=("$(extract_agnos https://commadist.azureedge.net/agnosupdate/system-$AGNOS_19_7.img.xz $AGNOS_19_7)")
+  fi
 fi
 # drop rootfs images no branch has used for two weeks
 find "$CACHE/agnos" -maxdepth 1 -name 'root-*' ! -newermt '-14 days' -exec rm -rf {} +
@@ -203,6 +209,19 @@ if [ $LAYOUT = openpilot ]; then
     selfdrive/controls/tests/test_longcontrol.py \
     selfdrive/test/longitudinal_maneuvers/test_longitudinal.py"
   rm -f $LIBSAFETY/libsafety.so
+elif [[ $BRANCH == xnor-* ]]; then
+  # stock xnor: none of Ryan's customizations or their tests, xnor's own Rivian tests instead
+  run_pc "python3 tools/test_runner.py -j$JOBS \
+    opendbc_repo/opendbc/car/rivian/tests \
+    opendbc_repo/opendbc/safety/tests/test_rivian.py \
+    openpilot/selfdrive/car/tests/test_cruise_speed.py \
+    openpilot/selfdrive/controls/tests/test_following_distance.py \
+    openpilot/selfdrive/controls/tests/test_longcontrol.py \
+    openpilot/selfdrive/controls/tests/test_offtrack.py \
+    openpilot/selfdrive/test/longitudinal_maneuvers/test_longitudinal.py \
+    openpilot/sunnypilot/mads/tests/test_rivian_geometry.py \
+    openpilot/sunnypilot/selfdrive/car/tests/test_custom_cruise.py \
+    openpilot/sunnypilot/selfdrive/controls/lib/tests/test_offtrack.py"
 else
   run_pc "python3 tools/test_runner.py -j$JOBS \
     opendbc_repo/opendbc/car/rivian/tests \

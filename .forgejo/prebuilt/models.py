@@ -11,6 +11,9 @@ must be updated to an upstream build of the new inputs.
 
 usage: models.py LAYOUT SRC CACHE_DIR GUEST_CACHE_DIR GUEST_ROOT
 prints the PREBUILT_MODELS JSON consumed by site_scons/site_init.py
+
+The pin whose inputs all match the checkout is used; a layout can have several
+(yeet-angle and stock xnor rx-master are both the sunnypilot layout).
 """
 import hashlib
 import json
@@ -23,11 +26,15 @@ COMMA_NIGHTLY = "https://raw.githubusercontent.com/commaai/openpilot/fe9b424f955
 SP_HF = "https://huggingface.co/datasets/sunnypilot/sunnypilot_models_v1/resolve/main/models/defaults"
 SP_DM = SP_HF + "/dm/" + urllib.parse.quote("model-dmonitoring_model-(September-14,-2026)-a5f44653-93")
 SP_SMALL = SP_HF + "/small/model-CD210-a5f44653-92"
+XNOR_DM = SP_HF + "/dm/" + urllib.parse.quote("model-dmonitoring_model-(October-21,-2026)-1aa3a430-122")
+XNOR_SMALL = SP_HF + "/small/model-CD210-1aa3a430-121"
+XNOR_RX_DEV = "https://raw.githubusercontent.com/xnor-tech/openpilot/77452d63355f31c8f241d556495217d88e21a519/openpilot/selfdrive/modeld/models"
 
 UPSTREAM = {
   # yeetfollow: comma nightly fe9b424f (2025-04-17, AGNOS 11.13) built with the
   # same tinygrad, compile3.py, SConscript and models.
-  "openpilot": {
+  "yeetfollow": {
+    "layout": "openpilot",
     "inputs": {
       "selfdrive/modeld/SConscript": "cecebfa18b2ca0840d9593e34a50b88990d0b584",
       "sunnypilot/modeld_v2/SConscript": "1a173dcdebd137d245eaa17e7e923e23ac19c9a9",
@@ -59,7 +66,8 @@ UPSTREAM = {
   # which is what sunnypilot's own prebuilt workflow ships for these inputs.
   # Its driving model is compiled for both comma cameras (1928x1208 and
   # 1344x760); an on-device scons build on tizi compiles only 1928x1208.
-  "sunnypilot": {
+  "yeet-angle": {
+    "layout": "sunnypilot",
     "inputs": {
       "openpilot/selfdrive/modeld/SConscript": "d19afd21dd0e6193b8ea67ab8a5f3c0caddfaea6",
       "openpilot/selfdrive/modeld/compile_modeld.py": "d851c3cc86cc11f57299dd2e1f786fed136360ba",
@@ -93,13 +101,47 @@ UPSTREAM = {
     },
     "chunked": True,
   },
+  # stock xnor rx-master (AGNOS 19.9): the bundles its own prebuilt workflow
+  # resolves from HF default_models.json (onnx_sha256 + tinygrad_ref 92b742f7).
+  # The driving warps have no HF bundle (xnor compiles them on its tici runner);
+  # they come from xnor's rx-dev prebuilt 77452d633, built on device from the
+  # same SConscript, tinygrad and camera/nv12 files, which also ships exactly
+  # the HF driving/DM artifacts below.
+  "xnor-rx-master": {
+    "layout": "sunnypilot",
+    "inputs": {
+      "openpilot/selfdrive/modeld/SConscript": "aec903235f801a72644cfba23d0048b643ff039d",
+      "openpilot/common/transformations/model.py": "ea1dff30e8fc4eabd5be0faf5822bb1279e88277",
+      "openpilot/common/transformations/camera.py": "17ac226cdbc6277217fecb5ddb9a87502ad4b76b",
+      "openpilot/system/camerad/cameras/nv12_info.py": "abd734ba50f38a69a3209f1da7478d1384a1dfd2",
+      "openpilot/selfdrive/modeld/models/driving_supercombo.onnx": "f030157ccd2bacbdc6d7b98358903cbacc0e0b34",
+      "openpilot/selfdrive/modeld/models/dmonitoring_model.onnx": "1d6527cf2c9c973db8727dcd68859e30242507eb",
+      "tinygrad_repo": "92b742f711c7d216fd3ed7a46a30a959e3c43bd4",
+    },
+    "targets": {
+      "openpilot/selfdrive/modeld/models/driving_tinygrad.pkl":
+        (f"{XNOR_SMALL}/driving_cd210_tinygrad.pkl", "6398a4b0e474eac003280599cef701cd01c670a42c0d74c7df72583bfc923329"),
+      "openpilot/selfdrive/modeld/models/dmonitoring_model_tinygrad.pkl":
+        (f"{XNOR_DM}/dmonitoring_model_tinygrad.pkl", "acefa66802a7b02bb4ee485725e5b5eb2e96522a3a82ff8efc83dad7568926fc"),
+      "openpilot/selfdrive/modeld/models/dm_warp_1928x1208_tinygrad.pkl":
+        (f"{XNOR_DM}/dm_warp_1928x1208_tinygrad.pkl", "b296e29eb8c1b88a930e743ba3efb1f0c4b12081ef805112fe1d91faad76e29f"),
+      "openpilot/selfdrive/modeld/models/dm_warp_1344x760_tinygrad.pkl":
+        (f"{XNOR_DM}/dm_warp_1344x760_tinygrad.pkl", "fbfc371f6cde5ee86eae031301ac169983bf22966fd25c3bb09ce84188ee89f0"),
+      "openpilot/selfdrive/modeld/models/driving_warp_1928x1208_tinygrad.pkl":
+        (f"{XNOR_RX_DEV}/driving_warp_1928x1208_tinygrad.pkl", "540b7d9c2dccb9b5fd5c8176f50ae57acd9bdd35cd2c82d94b063f7328101953"),
+      "openpilot/selfdrive/modeld/models/driving_warp_1344x760_tinygrad.pkl":
+        (f"{XNOR_RX_DEV}/driving_warp_1344x760_tinygrad.pkl", "6bfe4ecc35bd7711a36741087efadb52cedfc47fcb727add30708cde3fdcde8a"),
+    },
+    "chunked": False,
+  },
 }
 
 
 def git_object(src, spec):
   repo, _, path = spec.rpartition(":")
   cwd = os.path.join(src, repo) if repo else src
-  return subprocess.check_output(["git", "rev-parse", f"HEAD:{path}"], cwd=cwd, text=True).strip()
+  r = subprocess.run(["git", "rev-parse", "-q", "--verify", f"HEAD:{path}"], cwd=cwd, text=True, capture_output=True)
+  return r.stdout.strip() or "(missing)"
 
 
 def sha256(path):
@@ -124,11 +166,17 @@ def fetch(url, digest, dest):
 
 def main():
   layout, src, cache, guest_cache, guest_root = sys.argv[1:]
-  up = UPSTREAM[layout]
-  bad = [f"{k}: {git_object(src, k)} != {v}" for k, v in up["inputs"].items() if git_object(src, k) != v]
-  if bad:
-    sys.exit("::error::model compile inputs differ from the pinned upstream build; "
-             "update UPSTREAM in .forgejo/prebuilt/models.py:\n  " + "\n  ".join(bad))
+  bad = {}
+  for name, pin in UPSTREAM.items():
+    if pin["layout"] == layout:
+      bad[name] = [f"{k}: {git_object(src, k)} != {v}" for k, v in pin["inputs"].items() if git_object(src, k) != v]
+  matches = [name for name, b in bad.items() if not b]
+  if len(matches) != 1:
+    sys.exit("::error::model compile inputs match no single pinned upstream build; "
+             "update UPSTREAM in .forgejo/prebuilt/models.py:\n" +
+             "\n".join(f"  {name}:\n    " + ("\n    ".join(b) or "matches") for name, b in bad.items()))
+  print(f"model pin: {matches[0]}", file=sys.stderr)
+  up = UPSTREAM[matches[0]]
 
   out = {}
   for target, art in up["targets"].items():
