@@ -114,6 +114,11 @@ find "$CACHE/agnos" -maxdepth 1 -name 'root-*' ! -newermt '-14 days' -exec rm -r
 log "AGNOS $(cat "$ROOT/VERSION")"
 
 printf 'comma tizi\0' > "$WORK/dt_model"
+# msgq's SConscript picks the VisionBuf allocator by probing the build host:
+# File('/dev/ion').exists() -> visionbuf_ion.cc, else the /dev/shm one. The
+# runner has no /dev/ion, and the AGNOS camera driver can't import shm fds
+# (automotive/openpilot#7), so make the build see the device's /dev/ion.
+: > "$WORK/dev_ion"
 mkdir -p "$CACHE/scons/$LAYOUT"
 run() {  # cmd [extra proot args]
   local cmd=$1; shift
@@ -178,9 +183,9 @@ git -c core.compression=0 commit -q -m "openpilot v$VERSION release"
 
 # *** build ***
 log "scons build ($SCONS_ARGS)"
-run "scons -j$JOBS $SCONS_ARGS --site-dir=/ci/site_scons cache_dir=/data/scons_cache"
+run "scons -j$JOBS $SCONS_ARGS --site-dir=/ci/site_scons cache_dir=/data/scons_cache" -b "$WORK/dev_ion:/dev/ion"
 # no release signing cert in CI: same as build_release.sh with PANDA_DEBUG_BUILD
-run "scons -j$JOBS $SCONS_ARGS --site-dir=/ci/site_scons cache_dir=/data/scons_cache panda/"
+run "scons -j$JOBS $SCONS_ARGS --site-dir=/ci/site_scons cache_dir=/data/scons_cache panda/" -b "$WORK/dev_ion:/dev/ion"
 log "build done"
 
 # *** tests (in the built tree, before stripping) ***
@@ -242,7 +247,7 @@ git -c core.compression=0 commit -q --amend -m "openpilot v$VERSION prebuilt for
 Built from $BRANCH $SHA by Forgejo CI on AGNOS $(cat "$ROOT/VERSION")."
 
 # *** verify the tree is a usable prebuilt ***
-python3 "$HERE/verify_tree.py" "$LAYOUT" "$OUT" "$MODELS_ENV"
+python3 "$HERE/verify_tree.py" "$LAYOUT" "$OUT" "$MODELS_ENV" "$ROOT"
 
 # *** publish ***
 log "pushing $PREBUILT_BRANCH"

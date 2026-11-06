@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a stripped release tree is a usable tizi prebuilt.
 
-usage: verify_tree.py LAYOUT TREE PREBUILT_MODELS_JSON
+usage: verify_tree.py LAYOUT TREE PREBUILT_MODELS_JSON AGNOS_ROOT
 """
 import json
 import os
@@ -37,8 +37,37 @@ REQUIRED = {
 }
 
 
+# VisionBuf allocators in msgq; their marker strings end up in every binary
+# that links visionipc (camerad, encoderd, visionipc_pyx.so, ...).
+VISIONBUF_ALLOCATE = b"_ZN9VisionBuf8allocateEm"
+ION_MARKERS = (b"/dev/ion", b"IonFileHandle")
+SHM_MARKER = b"/dev/shm/msgq_visionbuf"
+
+
+def check_visionbuf(elf, agnos_root):
+  """The camera/ISP driver on AGNOS only maps ion buffers (CAM_REQ_MGR_MAP_BUF
+  imports the fd as ion). A visionipc built with the /dev/shm allocator makes
+  camerad abort in config_ife (automotive/openpilot#7)."""
+  if not os.path.isfile(os.path.join(agnos_root, "usr/include/linux/ion.h")):
+    return [f"AGNOS {agnos_root} has no linux/ion.h; recheck which VisionBuf allocator it needs"]
+  errors, users = [], []
+  for f in elf:
+    with open(f, "rb") as fh:
+      data = fh.read()
+    if VISIONBUF_ALLOCATE not in data:
+      continue
+    users.append(f)
+    if SHM_MARKER in data or not all(m in data for m in ION_MARKERS):
+      errors.append(f"{f} uses the /dev/shm VisionBuf allocator, AGNOS needs ion (visionbuf_ion.cc)")
+  if not any(u.endswith("system/camerad/camerad") for u in users):
+    errors.append("camerad not found among VisionBuf users")
+  print(f"VisionBuf ion allocator: {len(users) - len(errors)}/{len(users)} binaries ({', '.join(users)})")
+  return errors
+
+
 def main():
   layout, tree, models = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+  agnos_root = os.path.abspath(sys.argv[4])
   os.chdir(tree)
   errors = []
   if not os.path.isfile("prebuilt"):
@@ -65,6 +94,7 @@ def main():
         if fh.read(4) == b"\x7fELF":
           elf.append(f)
   print(f"prebuilt tree: {len(files)} files, {len(so)} compiled .so, {len(elf)} ELF executables/libs")
+  errors += check_visionbuf(elf, agnos_root)
   if errors:
     sys.exit("::error::prebuilt tree check failed:\n  " + "\n  ".join(errors))
 
