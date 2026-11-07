@@ -10,7 +10,8 @@
 # commit, scons, strip, restore third_party, touch prebuilt, amend.
 #
 # Env: BRANCH, SHA, REPO_URL (clone/push URL with credentials),
-#      GH_PUSH_URL (optional; GitHub URL with credentials for <branch>-prebuilt)
+#      GH_PUSH_URL (optional; GitHub URL with credentials for <branch>-prebuilt),
+#      PUBLISH (default 1; 0 = build, test and verify only, as for pull requests)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -276,14 +277,18 @@ Built from $BRANCH $SHA by Forgejo CI on AGNOS $(cat "$ROOT/VERSION")."
 python3 "$HERE/verify_tree.py" "$LAYOUT" "$OUT" "$MODELS_ENV" "$ROOT"
 
 # *** publish ***
-log "pushing $PREBUILT_BRANCH"
-git -c http.postBuffer=1048576000 -c pack.window=0 -c pack.depth=0 -c pack.compression=0 \
-  push -q -f "$REPO_URL" "HEAD:refs/heads/$PREBUILT_BRANCH"
-if [ -n "${GH_PUSH_URL:-}" ]; then
-  git -c http.postBuffer=1048576000 push -q -f "$GH_PUSH_URL" "HEAD:refs/heads/$PREBUILT_BRANCH"
-  log "pushed $PREBUILT_BRANCH to GitHub"
+if [ "${PUBLISH:-1}" = 0 ]; then
+  log "PUBLISH=0: not pushing $PREBUILT_BRANCH"
 else
-  echo "::warning::no GH_PREBUILT_TOKEN repo secret; $PREBUILT_BRANCH was not pushed to GitHub rawdigits/openpilot"
+  log "pushing $PREBUILT_BRANCH"
+  git -c http.postBuffer=1048576000 -c pack.window=0 -c pack.depth=0 -c pack.compression=0 \
+    push -q -f "$REPO_URL" "HEAD:refs/heads/$PREBUILT_BRANCH"
+  if [ -n "${GH_PUSH_URL:-}" ]; then
+    git -c http.postBuffer=1048576000 push -q -f "$GH_PUSH_URL" "HEAD:refs/heads/$PREBUILT_BRANCH"
+    log "pushed $PREBUILT_BRANCH to GitHub"
+  else
+    echo "::warning::no GH_PREBUILT_TOKEN repo secret; $PREBUILT_BRANCH was not pushed to GitHub rawdigits/openpilot"
+  fi
 fi
 echo "prebuilt commit: $(git rev-parse HEAD)"
 

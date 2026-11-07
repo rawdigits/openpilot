@@ -2,10 +2,12 @@ name: prebuilt
 
 # Build a release-style prebuilt tree for tizi (comma 3X) the way the branch's
 # build_release.sh does, run the Rivian/safety/longitudinal tests, then publish
-# <branch>-prebuilt. See .forgejo/prebuilt/build.sh.
+# <branch>-prebuilt. See .forgejo/prebuilt/build.sh. Pull requests build and
+# test the same way but publish nothing.
 on:
   push:
     branches: [yeetfollow, yeet-angle, xnor-rx-master, yeet-angle-brake, yeet-angle-tune, yeet-angle-brake-tune, yeet-angle-brake-smooth, yeet-angle-brake-levels, yeet-angle-eac-rearm, yeet-angle-combined, yeet-angle-standalone]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -21,12 +23,13 @@ jobs:
     steps:
       - name: Build, test and publish ${{ github.ref_name }}-prebuilt
         env:
-          BRANCH: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PUBLISH: ${{ github.event_name != 'pull_request' && '1' || '0' }}
           REPO_URL: http://ci:${{ github.token }}@git.rednu.com:8090/${{ github.repository }}.git
           # Optional repo secret: a GitHub token with push access to rawdigits/openpilot.
           # Only <branch>-prebuilt is pushed there, never the source branches.
-          GH_TOKEN: ${{ secrets.GH_PREBUILT_TOKEN }}
+          GH_TOKEN: ${{ github.event_name != 'pull_request' && secrets.GH_PREBUILT_TOKEN || '' }}
         run: |
           set -euo pipefail
           GH_PUSH_URL=""
