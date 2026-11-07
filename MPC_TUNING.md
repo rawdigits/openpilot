@@ -268,3 +268,106 @@ re-close and closing are identical to 7538ea628; the hard stops are equal or wit
 10.77 vs 10.81 m aggressive, 8.51 vs 8.54 standard, as a9920129c vs a44ab30a3). FCW comes from the stock MPC since
 a9920129c, which still plans to -3.5, so it can show in hard stops where 7538ea628 had none (aggressive stop 20 m/s,
 lead -5, min gap +0.66 m on both).
+
+## yeet-angle-brake-smooth: release slew on the accel request
+
+Ryan, 2026-11-06 23:01Z: a car cut in at ~27 mph and radarState `leadOne` flipped every 1-3 frames between the cut-in
+(~8.9-9.8 m, aLeadK ~ -3) and the old lead (~12.4-13.7 m, aLeadK ~ -0.3). The planner followed each flip, so the
+request bounced (-1.82 -1.72 -1.75 -1.75 -1.73 -2.52 -2.81 -2.81 -3.60 -3.60 -3.21 -4.40 -4.40 -3.82), and right after
+that the VDM raised `VDM_AdasFaultStatus=Imps_Cmd` and dropped ADAS. That's only a candidate cause: another Imps_Cmd
+came at 62 mph with a smooth ~0 request. This change does not claim to fix the fault. It makes sure a flickering lead
+can't release braking. A 79 mph hard stop on the same drive ramped -0.24 → -4.26 in ~0.7 s (up to ~76 m/s³) and the
+truck accepted it, so onset stays unlimited.
+
+`limit_release` in `longitudinal_planner.py` runs on the planner output (`output_a_target`) after the per-source floor
+clip. That covers both MPCs, cruise, e2e and the switches into and out of the hard MPC.
+
+- Onset (the output getting more negative) passes through unchanged, in one frame like before. A hard stop reaches the
+  same decel at the same time as on ed39021a3.
+- Release: once the previous output is below `ACCEL_RELEASE_BELOW` -1.0 m/s², it may get less negative by at most
+  `ACCEL_RELEASE_RATE` 2.5 m/s³ (0.125 m/s² per 20 Hz frame). Above -1.0 nothing changes. Cruise and accel aren't
+  touched, except that a release from below -1.0 keeps ramping at 2.5 m/s³ past -1.0 for the frames it started below
+  it.
+- Reset (not engaged, longControlState off, which covers disengage, longActive false and driver brake/gas override,
+  and an uninitialized vCruise) skips the limit. The output goes straight to aEgo as before.
+- While the limit holds the output, the plan source stays the previous one. That's the braking still being released,
+  so `test_e2e_does_not_cap_lead_braking` still sees only MPC sources below -3.5.
+- The MPCs start from the limited value (`set_cur_state(v, output_a_target)`), as does `v_desired_filter`. It's the
+  accel actually requested. Starting from the unlimited value would make the MPC plan from an accel the car was never
+  asked for, and its a-change cost would then pull the next plan toward a release that didn't happen.
+
+The rate, from the maneuver plant with the Rivian CP (`test_hard_brake_parity` scenarios, all personalities):
+
+| Release rate (m/s³) | normal scenarios (39) | worst hard-stop min gap vs ed39021a3 | flicker min gap (aggr., 6 random flicker patterns) |
+|---|---|---|---|
+| none (ed39021a3) | - | - | -0.86 .. -0.47 m |
+| 1.5 | identical | +0.05 m or better, but holds braking long after the stop (output up to 2.7 m/s² off ed39021a3's) | 0.41 .. 0.63 m |
+| 2.0 | identical | +0.003 m or better, output up to 2.1 m/s² off | 0.21 .. 0.41 m |
+| **2.5** | identical | **never worse** (+0.009 to +1.13 m where it changes), output up to 1.3 m/s² off | -0.16 .. -0.02 m |
+| 3.0 | identical | better or the same, only the aggressive stopped car changes | -0.42 .. -0.18 m |
+| 4.0 | identical | the same, it barely binds | - |
+
+The planner's own release while braking hard is 1.3-2.95 m/s³ in the cap-limited stops (4.7 m/s³ once, the aggressive
+stopped car right after its -6.5 peak). At 2.5 the slew trims only the fastest of those (7 of 12 scenarios change, all
+toward a larger gap), and the 23:01Z-style flicker
+releases of 0.2-1.3 m/s² per frame (4-27 m/s³) are cut to 0.125. 1.5-2.0 would smooth the flicker more but hold
+braking a long way into normal stops. 3.0+ lets most of a flickered frame through again. -1.0 is the release threshold
+asked for. Starting it at 0 instead gives the same results in every scenario here (gentle braking above -1.0 never
+releases faster than 2.5 m/s³ in the sims).
+
+Results, ed39021a3 → now (`test_hard_brake_parity`; min gap below 0 is contact; max release step is the largest
+per-frame rise from below -1.0; hard-MPC switch steps are per frame, entry / exit):
+
+| Scenario | min gap (m) | min accel | time to min accel (s) | max release step (m/s²) | switch steps entry / exit |
+|---|---|---|---|---|---|
+| aggressive lead brakes -6 from 30, 30 m | 0.92 → 0.93 | -6.32 → -6.32 | 5.30 → 5.30 | 0.133 → 0.125 | -0.148 / 0.085 → same |
+| aggressive 35 m/s, lead 25 at 24 m | 10.77 → 10.81 | -5.25 → -5.25 | 0.55 → 0.55 | 0.131 → 0.125 | -1.862 / 0.085 → -1.862 / 0.079 |
+| aggressive lead brakes -4 from 25, 1s gap | 1.04 → 1.06 | -4.73 → -4.73 | 6.55 → 6.55 | 0.141 → 0.125 | -0.046 / 0.086 → -0.046 / 0.083 |
+| aggressive stopped car at 30 m/s, 70 m | -1.04 → 0.09 | -6.50 → -6.50 | 0.05 → 0.05 | 0.234 → 0.125 | no switch (hard from the first frame) |
+| standard lead brakes -6 from 30, 30 m | -3.93 → -3.46 | -6.49 → -6.49 | 5.20 → 5.20 | 0.147 → 0.125 | -0.103 / - → same |
+| standard 35 m/s, lead 25 at 24 m | 8.51 → 8.51 | -4.31 → -4.31 | 0.85 → 0.85 | 0.090 → 0.090 | -0.728 / 0.090 → same |
+| standard lead brakes -4 from 25, 1s gap | -2.47 → -2.47 | -4.71 → -4.71 | 6.55 → 6.55 | 0.109 → 0.109 | -0.029 / - → same |
+| standard stopped car at 30 m/s, 70 m | -4.61 → -3.96 | -6.50 → -6.50 | 0.20 → 0.20 | 0.147 → 0.125 | no switch |
+| relaxed lead brakes -6 from 30, 30 m | -0.75 → -0.75 | -5.57 → -5.57 | 5.30 → 5.30 | 0.102 → 0.102 | -0.119 / - → same |
+| relaxed 35 m/s, lead 25 at 24 m | 11.29 → 11.29 | -5.09 → -5.09 | 0.80 → 0.80 | 0.100 → 0.100 | -0.805 / 0.071 → same |
+| relaxed lead brakes -4 from 25, 1s gap | 0.45 → 0.45 | -3.72 → -3.72 | 6.55 → 6.55 | 0.066 → 0.066 | -0.019 / 0.061 → same |
+| relaxed stopped car at 30 m/s, 70 m | -4.12 → -3.47 | -6.50 → -6.50 | 0.15 → 0.15 | 0.147 → 0.125 | no switch |
+| aggressive 23:01Z flicker | 3.75 → 4.07 | -2.99 → -2.90 | 2.35 → 2.35 | 0.595 → 0.125 | no hard braking |
+| standard 23:01Z flicker | 3.13 → 3.18 | -2.37 → -2.37 | 2.35 → 2.35 | 0.215 → 0.125 | no hard braking |
+| relaxed 23:01Z flicker | 5.53 → 5.60 | -2.42 → -2.42 | 2.35 → 2.35 | 0.243 → 0.125 | no hard braking |
+
+- Hard-MPC switches: entry (largest step -1.86 m/s² in one frame, aggressive 35 m/s, lead 25 at 24 m) always brakes
+  harder, so it's onset and stays unlimited, as asked. Exit happens only once the output is above -3.5, and its step
+  is at most 0.125 m/s² per frame now (0.090 before, under 2.5 m/s³ already, so only 0.085 → 0.079 and 0.086 → 0.083
+  changed).
+- Flicker (`test_flickering_lead_does_not_release`): ego at 12.9 m/s, the old lead at 13.7 m (aLeadK -0.3) and the
+  cut-in at 9.8 m braking at -3 for 1.5 s, `leadOne` alternating in the logged 1-3 frame pattern for 2 s. Aggressive
+  output, ed39021a3: -0.66 -0.81 -0.70 -1.19 -0.87 -0.99 -1.41 -1.57 -1.80 -1.54 -2.02 -1.60 ...; now: -0.66 -0.81 -0.70
+  -1.19 -1.07 -0.94 -1.46 -1.55 -1.81 -1.69 -1.96 -1.84 ... While braking below -1.0 it rises by at most 0.125 m/s² per frame
+  (2.5 m/s³). It isn't strictly monotonic: a flickered frame still releases by up to that much. The aggressive peak is
+  0.09 m/s² lower (-2.90 vs -2.99) because it kept braking through the flicker. That ends 0.32 m further from the
+  cut-in, at the same time to the peak.
+- Normal scenarios (steady 15-35 m/s, lead decel, cut-in at a 1 s gap, closing 2-5 m/s, every personality,
+  `test_normal_following_is_tuned_planner`) are bit for bit ed39021a3. That's also true of the yeet-angle-brake-tune
+  report above: pull-away, re-close, steady gap and closing 5 / 8 m/s at 30 / 35 m/s for all personalities. Its hard
+  stops only get better: aggressive stop 20@5 0.66 → 1.40 m, 30@4 0.01 → 0.38, 30@6 -0.27 → 0.93, 35@6.5 -1.96 → -0.81,
+  standard 30@6 -2.19 → -2.18, 35@6.5 -3.33 → -3.14, peak decel identical. A stop and go behind a lead (15 m/s to 0
+  and back to 10) is identical too.
+
+Guard tests (`test_hard_brake_parity`): `test_release_slew_keeps_hard_braking` checks every cap-limited stop's min gap
+≥ ed39021a3 - 0.05 m, the same min accel reached no later, and the release bounded. The ed39021a3 reference is in
+`hard_brake_parity.json`, recorded from ed39021a3's planner, and the test also checks it against the same planner
+without the slew. `test_hard_brake_switch_steps` checks entry steps equal ed39021a3's and exit steps are bounded.
+`test_flickering_lead_does_not_release` covers the flicker, `test_release_is_immediate_on_reset` the reset, and
+`test_limit_release` the function itself. `test_normal_following_is_tuned_planner` also checks bit for bit equality
+with the planner without the slew. No vehicle validation yet.
+
+Follow-up, not in this change: the flicker itself. Lead "stickiness" for cut-ins (holding the closer lead in radard or
+the planner for a few frames instead of following each flip) would keep the plan from switching targets in the first
+place. The slew only bounds the output while it does.
+
+Which planner is in use is visible on the device: `longitudinalPlanSP.hardBrake` (`custom.capnp`, new field @8, set from
+`LongitudinalPlanner.hard_brake` every cycle), and every switch logs `cloudlog.event("hard_brake_switch")` with
+`prev_planner` / `planner` (`stock` or `hard`), `aTarget` (the output that cycle), `vEgo` and the plan `source`.
+`test_hard_brake_published` checks the flag is True while the hard MPC is used in two hard stops, False all through
+steady following, and that each switch logs one event.

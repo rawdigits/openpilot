@@ -13264,5 +13264,133 @@
    "min_gap": -4.124,
    "min_accel": -6.5
   }
+ },
+ "ed39021a3": {
+  "aggressive lead brakes -6 from 30, 30 m": {
+   "min_gap": 0.924,
+   "min_accel": -6.3242,
+   "t_min_accel": 5.3,
+   "entry_steps": [
+    -0.1485
+   ],
+   "exit_steps": [
+    0.0852
+   ],
+   "max_release_step": 0.133
+  },
+  "aggressive 35 m/s, lead 25 at 24 m": {
+   "min_gap": 10.774,
+   "min_accel": -5.2506,
+   "t_min_accel": 0.55,
+   "entry_steps": [
+    -1.862
+   ],
+   "exit_steps": [
+    0.0845
+   ],
+   "max_release_step": 0.131
+  },
+  "aggressive lead brakes -4 from 25, 1s gap": {
+   "min_gap": 1.035,
+   "min_accel": -4.7282,
+   "t_min_accel": 6.55,
+   "entry_steps": [
+    -0.0457
+   ],
+   "exit_steps": [
+    0.0855
+   ],
+   "max_release_step": 0.1408
+  },
+  "aggressive stopped car at 30 m/s, 70 m": {
+   "min_gap": -1.036,
+   "min_accel": -6.5,
+   "t_min_accel": 0.05,
+   "entry_steps": [],
+   "exit_steps": [],
+   "max_release_step": 0.2344
+  },
+  "standard lead brakes -6 from 30, 30 m": {
+   "min_gap": -3.926,
+   "min_accel": -6.4868,
+   "t_min_accel": 5.2,
+   "entry_steps": [
+    -0.1027
+   ],
+   "exit_steps": [],
+   "max_release_step": 0.147
+  },
+  "standard 35 m/s, lead 25 at 24 m": {
+   "min_gap": 8.512,
+   "min_accel": -4.3146,
+   "t_min_accel": 0.85,
+   "entry_steps": [
+    -0.7284
+   ],
+   "exit_steps": [
+    0.0903
+   ],
+   "max_release_step": 0.0903
+  },
+  "standard lead brakes -4 from 25, 1s gap": {
+   "min_gap": -2.47,
+   "min_accel": -4.7128,
+   "t_min_accel": 6.55,
+   "entry_steps": [
+    -0.0292
+   ],
+   "exit_steps": [],
+   "max_release_step": 0.1088
+  },
+  "standard stopped car at 30 m/s, 70 m": {
+   "min_gap": -4.614,
+   "min_accel": -6.5,
+   "t_min_accel": 0.2,
+   "entry_steps": [],
+   "exit_steps": [],
+   "max_release_step": 0.1474
+  },
+  "relaxed lead brakes -6 from 30, 30 m": {
+   "min_gap": -0.75,
+   "min_accel": -5.5687,
+   "t_min_accel": 5.3,
+   "entry_steps": [
+    -0.1187
+   ],
+   "exit_steps": [],
+   "max_release_step": 0.102
+  },
+  "relaxed 35 m/s, lead 25 at 24 m": {
+   "min_gap": 11.286,
+   "min_accel": -5.0919,
+   "t_min_accel": 0.8,
+   "entry_steps": [
+    -0.8049
+   ],
+   "exit_steps": [
+    0.0706
+   ],
+   "max_release_step": 0.1003
+  },
+  "relaxed lead brakes -4 from 25, 1s gap": {
+   "min_gap": 0.449,
+   "min_accel": -3.7158,
+   "t_min_accel": 6.55,
+   "entry_steps": [
+    -0.0187
+   ],
+   "exit_steps": [
+    0.0611
+   ],
+   "max_release_step": 0.0663
+  },
+  "relaxed stopped car at 30 m/s, 70 m": {
+   "min_gap": -4.124,
+   "min_accel": -6.5,
+   "t_min_accel": 0.15,
+   "entry_steps": [],
+   "exit_steps": [],
+   "max_release_step": 0.1475
+  }
  }
 }

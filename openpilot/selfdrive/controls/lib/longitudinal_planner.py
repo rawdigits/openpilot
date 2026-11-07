@@ -39,6 +39,12 @@ HARD_BRAKE_T = 1.0
 HARD_BRAKE_CAP_MARGIN = 0.05
 HARD_BRAKE_EXIT_T = 1.0
 
+# Release slew (yeet-angle-brake-smooth, see MPC_TUNING.md): while the planner output is braking below
+# ACCEL_RELEASE_BELOW, it may get less negative by at most ACCEL_RELEASE_RATE per second, so a lead input that flickers
+# for a frame can't release braking. Braking harder (onset) is never limited. Reset releases immediately.
+ACCEL_RELEASE_RATE = 2.5  # m/s^3
+ACCEL_RELEASE_BELOW = -1.0  # m/s^2
+
 # Lookup table for turns
 _A_TOTAL_MAX_V = [1.7, 3.2]
 _A_TOTAL_MAX_BP = [20., 40.]
@@ -52,6 +58,12 @@ def get_cruise_jerk(v_ego, personality=log.LongitudinalPersonality.standard):
   if personality == log.LongitudinalPersonality.aggressive:
     return np.interp(v_ego, A_CRUISE_MAX_BP, J_CRUISE_VALS_AGGRESSIVE)
   return np.interp(v_ego, A_CRUISE_MAX_BP, J_CRUISE_VALS)
+
+def limit_release(a_target, a_prev, dt):
+  """Rate-limits the release of braking below ACCEL_RELEASE_BELOW, onset passes through."""
+  if a_prev < ACCEL_RELEASE_BELOW:
+    return min(a_target, a_prev + ACCEL_RELEASE_RATE * dt)
+  return a_target
 
 def get_coast_accel(pitch):
   return np.sin(pitch) * -5.65 - 0.3  # fitted from data using xx/projects/allow_throttle/compute_coast_accel.py
@@ -129,6 +141,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg
 
+    # last published output and source, the reference of the release slew
+    a_output_prev, source_prev = self.output_a_target, self.mpc.source
     if reset_state:
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
@@ -146,6 +160,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
     self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
     self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
+    hard_brake_prev = self.hard_brake
     mpc = self.update_hard_brake(sm, prev_accel_constraint, reset_state)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.v_solution)
@@ -186,6 +201,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target, a_floor, self.mpc.source = max(a_floor_min[0], a_floor_min[1]), a_floor_min[1], a_floor_min[2]
     self.output_should_stop = any(c[3] for c in candidates)
     self.output_a_target = np.clip(output_a_target, a_floor, ACCEL_MAX)
+    # one place for every source and both MPCs, including the hard MPC's entry and exit. The MPCs start the next cycle
+    # from this limited value (set_cur_state), the accel actually requested. While it holds the output, the braking
+    # being released is the previous source's.
+    if not reset_state:
+      a_limited = limit_release(self.output_a_target, a_output_prev, self.dt)
+      if a_limited < self.output_a_target:
+        self.output_a_target, self.mpc.source = a_limited, source_prev
+
+    if self.hard_brake != hard_brake_prev:
+      cloudlog.event("hard_brake_switch", planner="hard" if self.hard_brake else "stock",
+                     prev_planner="hard" if hard_brake_prev else "stock", aTarget=float(self.output_a_target),
+                     vEgo=float(v_ego), source=str(self.mpc.source))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
