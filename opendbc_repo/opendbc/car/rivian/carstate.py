@@ -4,7 +4,8 @@ from opendbc.car import Bus, structs
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.rivian.values import DBC, GEAR_MAP, RivianFlags
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.rivian.rivian_bridge import RivianBridge
+from opendbc.car.carlog import carlog
+from opendbc.car.rivian.rivian_bridge import FOLLOW_LEVELS, PERSONALITY_FOLLOW_LEVEL, ButtonSource, RivianBridge
 from opendbc.sunnypilot.car.rivian.carstate_ext import CarStateExt, MAX_SET_SPEED
 
 GearShifter = structs.CarState.GearShifter
@@ -29,6 +30,9 @@ class CarState(CarStateBase, CarStateExt):
     self._last_bridge_speed_cluster = 0.
     self.sign_speed = 10.  # dash m/s, last valid traffic sign
     self._gas_override = False
+    # yeet-angle-standalone: "comma" (the kit's forwarded wheel buttons) or "bridge" owns set speed and gap
+    self.button_source = "bridge"
+    self._button_source_log: tuple[str, str] | None = None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -126,14 +130,70 @@ class CarState(CarStateBase, CarStateExt):
     self.eac_status = int(cp.vl["EPAS_AdasStatus"]["EPAS_EacStatus"])
     self.hands_on_level = int(cp.vl["EPAS_SystemStatus"]["EPAS_HandsOnLevel"])
 
+    self.update_forwarded_buttons(can_parsers)
+    self.update_button_source()
     self.update_bridge(ret, int(cp_adas.vl["ACM_tsrCmd"]["ACM_tsrSpdDisClsMain"]))
     CarStateExt.update(self, ret, can_parsers)
+    if self.comma_buttons:
+      self.update_comma_follow_level(self.scroll_steps)
     if self.bridge is not None and not self.bridge.stale and self.bridge.bridge_personality >= 0:
       # The bridge supplies the absolute gap. Do not also cycle it from the
       # kit's forwarded scroll-wheel event; retain native buttons if offline.
       ret.buttonEvents = [b for b in ret.buttonEvents if b.type != structs.CarState.ButtonEvent.Type.gapAdjustCruise]
 
     return ret, ret_sp
+
+  def update_button_source(self) -> None:
+    """RivianButtonSource (0 Auto, 1 Comma, 2 Bridge): who owns set speed and follow gap. Comma needs the kit's
+    forwarded wheel buttons, Auto and Comma fall back to the bridge without them. Bridge falls back to the wheel
+    buttons, as before, while it is stale."""
+    if self.bridge is None:
+      self.comma_buttons = self.suppress_button_speed = False
+      return
+    requested = self.bridge.button_source
+    if requested == ButtonSource.BRIDGE:
+      source, reason = "bridge", "selected" if not self.bridge.stale else "selected, stale: wheel buttons as before"
+    elif self.forwarded_buttons:
+      source, reason = "comma", "auto, forwarded buttons" if requested == ButtonSource.AUTO else "selected"
+    elif requested == ButtonSource.COMMA:
+      source, reason = "bridge", "comma selected but no forwarded buttons"
+    else:
+      source, reason = "bridge", "auto, no forwarded buttons"
+    if (source, reason) != self._button_source_log:
+      carlog.warning("rivian buttons: source=%s reason=%s", source, reason)
+      self._button_source_log = (source, reason)
+
+    if source != self.button_source and source == "bridge":
+      self.bridge.comma_follow_level = 0  # back on the bridge's level; picked up again from there next time
+    self.button_source = source
+    self.comma_buttons = source == "comma"
+    self.bridge.comma_gap = self.comma_buttons
+    # no double handling: while the bridge has a target, the truck's own reaction to a press reaches us through it
+    self.suppress_button_speed = source == "bridge" and not self.bridge.stale and self.bridge.set_speed_ms > 0
+
+  def update_comma_follow_level(self, steps: int) -> None:
+    """Comma: the scroll wheel moves the follow level 1-4 one per counter step, clamped. The bridge's poll thread
+    writes it to RivianFollowLevel and its personality to LongitudinalPersonality, as for the bridge's level."""
+    bridge = self.bridge
+    if bridge is None:
+      return
+    level = bridge.comma_follow_level
+    if level not in FOLLOW_LEVELS:
+      # start where the gap is: the fresh bridge's level, else LongitudinalPersonality once the poll thread read it
+      if not bridge.stale and bridge.follow_level in FOLLOW_LEVELS:
+        level = bridge.follow_level
+      elif bridge.personality_param in PERSONALITY_FOLLOW_LEVEL:
+        level = PERSONALITY_FOLLOW_LEVEL[bridge.personality_param]
+      elif steps:
+        level = 2
+      else:
+        return
+      bridge.comma_follow_level = level
+    if steps:
+      # RivianScrollInvert False: counter up = farther
+      new_level = max(FOLLOW_LEVELS[0], min(level + (-steps if bridge.scroll_invert else steps), FOLLOW_LEVELS[-1]))
+      carlog.warning("rivian buttons: gap delta=%d invert=%s level=%d->%d", steps, bridge.scroll_invert, level, new_level)
+      bridge.comma_follow_level = new_level
 
   def update_bridge(self, ret: structs.CarState, tsr_speed: int = 0) -> None:
     if self.bridge is None:
@@ -149,7 +209,8 @@ class CarState(CarStateBase, CarStateExt):
     sign_speed = self.sign_speed
     if tsr_speed not in (0, 254, 255):  # 0=No Recognition, 254=Reserved, 255=Invalid
       sign_speed = min(tsr_speed * CV.MPH_TO_MS, MAX_SET_SPEED)  # 253=Unlimited_Speed
-    bridge_target = not self.bridge.stale and self.bridge.set_speed_ms > 0
+    # Comma ignores the bridge's set speed and follow level, sign offset and gas override stay
+    bridge_target = not self.comma_buttons and not self.bridge.stale and self.bridge.set_speed_ms > 0
     if sign_speed != self.sign_speed and abs(self.set_speed_cluster - sign_speed) <= 9 and \
        self.bridge.sign_offset != 0 and (not bridge_target or self._gas_override):
       self.set_speed_cluster = sign_speed * (1 + 5 * self.bridge.sign_offset / 100)
@@ -158,13 +219,18 @@ class CarState(CarStateBase, CarStateExt):
     # Follow sync is independent of gasPressed AND cruise engagement. Keep
     # this at the top level: nesting under gas override caused 06f98b3's bug.
     if not self.bridge.stale:
-      self.bridge.request_personality(self.bridge.bridge_personality)
       target_cluster_ms = self.bridge.set_speed_ms
-      # Accept single mph/kph steps while ignoring floating-point noise.
-      if ret.cruiseState.enabled and target_cluster_ms > 0 and abs(target_cluster_ms - self._last_bridge_speed_cluster) > 0.01:
-        self._last_bridge_speed_cluster = target_cluster_ms
-        self.set_speed_cluster = target_cluster_ms
-        self._gas_override = False
+      if self.comma_buttons:
+        # tracked, not applied: a later fallback to the bridge only applies its next change, no jump on the switch
+        if ret.cruiseState.enabled and target_cluster_ms > 0:
+          self._last_bridge_speed_cluster = target_cluster_ms
+      else:
+        self.bridge.request_personality(self.bridge.bridge_personality)
+        # Accept single mph/kph steps while ignoring floating-point noise.
+        if ret.cruiseState.enabled and target_cluster_ms > 0 and abs(target_cluster_ms - self._last_bridge_speed_cluster) > 0.01:
+          self._last_bridge_speed_cluster = target_cluster_ms
+          self.set_speed_cluster = target_cluster_ms
+          self._gas_override = False
 
     # Hold an accelerator override until the bridge set speed changes. Applying
     # bridge changes only once also lets the kit's speed buttons keep working.

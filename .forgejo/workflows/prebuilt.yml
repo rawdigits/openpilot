@@ -5,7 +5,7 @@ name: prebuilt
 # <branch>-prebuilt. See .forgejo/prebuilt/build.sh.
 on:
   push:
-    branches: [yeetfollow, yeet-angle, xnor-rx-master, yeet-angle-brake, yeet-angle-tune, yeet-angle-brake-tune, yeet-angle-brake-smooth, yeet-angle-brake-levels, yeet-angle-eac-rearm, yeet-angle-combined]
+    branches: [yeetfollow, yeet-angle, xnor-rx-master, yeet-angle-brake, yeet-angle-tune, yeet-angle-brake-tune, yeet-angle-brake-smooth, yeet-angle-brake-levels, yeet-angle-eac-rearm, yeet-angle-combined, yeet-angle-standalone]
   workflow_dispatch:
 
 concurrency:

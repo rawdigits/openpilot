@@ -20,6 +20,13 @@ MAX_SET_SPEED = 50.0  # dash m/s (180 kph)
 MIN_SET_SPEED = 1.0  # dash m/s, yeetfollow
 MIN_SPEED_FOR_RATIO = 5.0  # m/s, avoid cluster quantization near standstill
 SPEED_RATIO_TAU = 5.0  # seconds
+# yeet-angle-standalone: forwarded wheel buttons count as present with a valid scroll counter in the last ~1 s
+BUTTONS_TIMEOUT_FRAMES = int(1.0 / DT_CTRL)
+
+
+def scroll_delta(prev: int, cur: int) -> int:
+  """Signed change of the 8-bit RightButton_Scroll rolling counter, across the 255 -> 0 wrap either way."""
+  return (int(cur) - int(prev) + 128) % 256 - 128
 
 
 class CarStateExt:
@@ -37,6 +44,32 @@ class CarStateExt:
     self.increase_counter = 0
     self.decrease_counter = 0
 
+    # yeet-angle-standalone, set by CarState before each update:
+    #  comma_buttons: the wheel buttons own the gap, report scroll_steps instead of gapAdjustCruise events
+    #  suppress_button_speed: the bridge owns the set speed, the wheel buttons must not change it
+    self.comma_buttons = False
+    self.suppress_button_speed = False
+    self.scroll_steps = 0  # signed counter steps this frame, comma_buttons only
+    self._scroll_prev: int | None = None
+    self._button_frame = 0
+    self._buttons_valid_frame = -BUTTONS_TIMEOUT_FRAMES - 1
+
+  @property
+  def forwarded_buttons(self) -> bool:
+    """The xnor kit's WheelButtons_Fwd is being received with a valid scroll counter."""
+    return self._button_frame - self._buttons_valid_frame <= BUTTONS_TIMEOUT_FRAMES
+
+  def update_forwarded_buttons(self, can_parsers: dict[StrEnum, CANParser]) -> None:
+    self._button_frame += 1
+    if not (self.CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE):
+      return
+    cp_park = can_parsers[Bus.alt]
+    cp_park.vl["WheelButtons_Fwd"]  # registers the message before vl_all is read
+    if any(v != 255 for v in cp_park.vl_all["WheelButtons_Fwd"]["RightButton_Scroll"]):
+      self._buttons_valid_frame = self._button_frame
+    if not self.forwarded_buttons:
+      self._scroll_prev = None  # the first sample after a gap is a new reference, not a step
+
   def update_longitudinal_upgrade(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> None:
     harness = bool(self.CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
     cp_adas = can_parsers[Bus.adas]
@@ -52,10 +85,16 @@ class CarStateExt:
 
         # distance scroll wheel
         right_scroll = cp_park.vl["WheelButtons_Fwd"]["RightButton_Scroll"]
+        self.scroll_steps = 0
         if right_scroll != 255:
-          if self.distance_button != right_scroll:
+          if self.comma_buttons:
+            # directional and absolute, CarState moves the follow level; no gapAdjustCruise cycling
+            if self._scroll_prev is not None:
+              self.scroll_steps = scroll_delta(self._scroll_prev, right_scroll)
+          elif self.distance_button != right_scroll:
             ret.buttonEvents = [structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise)]
           self.distance_button = right_scroll
+          self._scroll_prev = int(right_scroll)
 
         # button logic for set-speed
         self.increase_button = cp_park.vl["WheelButtons_Fwd"]["RightButton_RightClick"] == 2
@@ -69,13 +108,14 @@ class CarStateExt:
       long_press_step = 10.0 if metric else 5.0
       set_speed_converted = self.set_speed_cluster * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH)
 
-      if self.increase_button:
+      # suppress_button_speed: the bridge applies the truck's own reaction to the same press, no double handling
+      if self.increase_button and not self.suppress_button_speed:
         if self.increase_counter % 66 == 0:
           self.set_speed_cluster = (int(math.ceil((set_speed_converted + 1) / long_press_step)) * long_press_step) * conversion
         elif not prev_increase_button:
           self.set_speed_cluster += conversion
 
-      if self.decrease_button:
+      if self.decrease_button and not self.suppress_button_speed:
         if self.decrease_counter % 66 == 0:
           self.set_speed_cluster = (int(math.floor((set_speed_converted - 1) / long_press_step)) * long_press_step) * conversion
         elif not prev_decrease_button:

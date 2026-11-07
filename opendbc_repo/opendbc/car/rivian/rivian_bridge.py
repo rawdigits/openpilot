@@ -24,6 +24,15 @@ FOLLOW_LEVELS = (1, 2, 3, 4)
 # to once the bridge is stale: the bridge's own mapping, the nearest personality with a gap at least as long as the
 # level's (T_FOLLOW 0.6 / 1.1 / 1.8 s vs the levels' 0.6 / 1.0 / 1.4 / 1.8 s), so a fallback never follows closer
 FOLLOW_LEVEL_PERSONALITY = {1: 0, 2: 1, 3: 2, 4: 2}
+# yeet-angle-standalone: the follow level a LongitudinalPersonality starts the wheel scroll at (T_FOLLOW 0.6 / 1.1 / 1.8 s)
+PERSONALITY_FOLLOW_LEVEL = {0: 1, 1: 2, 2: 4}
+
+
+class ButtonSource:
+  """RivianButtonSource: who owns set speed and follow gap. Auto = Comma with the xnor kit's forwarded wheel buttons."""
+  AUTO = 0
+  COMMA = 1
+  BRIDGE = 2
 
 
 def _drop_rt_scheduling_for_this_thread():
@@ -80,6 +89,14 @@ class RivianBridge:
     self._last_written_follow_level = None
     # TrafficSignOffset: 0=off, 1/2/3 = sign speed +5/10/15 %, read here so carstate never touches Params
     self.sign_offset = 1
+    # yeet-angle-standalone: RivianButtonSource, RivianScrollInvert and LongitudinalPersonality, read here too
+    self.button_source = ButtonSource.AUTO
+    self.scroll_invert = False
+    self.personality_param = None
+    # set by carstate while the wheel buttons own the gap: the bridge's follow level and personality are ignored and
+    # comma_follow_level (0 = not set yet) is written instead
+    self.comma_gap = False
+    self.comma_follow_level = 0
     self._thread = threading.Thread(target=self._poll_loop, name="rivian_bridge", daemon=True)
     if start:
       self._thread.start()
@@ -116,6 +133,7 @@ class RivianBridge:
       self._sync_personality()
       self._sync_follow_level()
       self._read_sign_offset()
+      self._read_button_params()
       time.sleep(POLL_INTERVAL)
 
   def request_personality(self, personality):
@@ -125,6 +143,9 @@ class RivianBridge:
       self._requested_personality = personality
 
   def _sync_personality(self):
+    if self.comma_gap:
+      self._sync_comma_personality()
+      return
     personality = self._requested_personality
     if self.stale or self.bridge_personality < 0:
       self._last_written_personality = None
@@ -142,10 +163,32 @@ class RivianBridge:
     except Exception:
       carlog.exception("Unable to sync Rivian bridge personality")
 
+  def _sync_comma_personality(self):
+    # the wheel scroll's level through the same mapping as the bridge's, written on change
+    level = self.comma_follow_level
+    if level not in FOLLOW_LEVELS:
+      return
+    personality = FOLLOW_LEVEL_PERSONALITY[level]
+    if personality == self._last_written_personality:
+      return
+    try:
+      if self._params is None:
+        from openpilot.common.params import Params
+        self._params = Params()
+      self._params.put("LongitudinalPersonality", personality)
+      self._last_written_personality = personality
+      self.personality_param = personality
+    except Exception:
+      carlog.exception("Unable to sync Rivian wheel button personality")
+
   def _sync_follow_level(self):
     # yeet-angle-brake-levels: the truck's follow level 1-4 for the planner, 0 while the bridge is stale or has no valid
     # level, so it falls back to LongitudinalPersonality. Written on change, from this (poll) thread only.
-    level = 0 if self.stale else max(self.follow_level, 0)
+    # yeet-angle-standalone: the wheel scroll's level instead while the wheel buttons own the gap.
+    if self.comma_gap:
+      level = self.comma_follow_level if self.comma_follow_level in FOLLOW_LEVELS else 0
+    else:
+      level = 0 if self.stale else max(self.follow_level, 0)
     if level == self._last_written_follow_level:
       return
     try:
@@ -165,6 +208,21 @@ class RivianBridge:
       offset = self._params.get("TrafficSignOffset", return_default=True)
       if type(offset) is int and offset in (0, 1, 2, 3):
         self.sign_offset = offset
+    except Exception:
+      pass
+
+  def _read_button_params(self):
+    try:
+      if self._params is None:
+        from openpilot.common.params import Params
+        self._params = Params()
+      source = self._params.get("RivianButtonSource", return_default=True)
+      if type(source) is int and source in (ButtonSource.AUTO, ButtonSource.COMMA, ButtonSource.BRIDGE):
+        self.button_source = source
+      self.scroll_invert = self._params.get_bool("RivianScrollInvert")
+      personality = self._params.get("LongitudinalPersonality", return_default=True)
+      if type(personality) is int and personality in (0, 1, 2):
+        self.personality_param = personality
     except Exception:
       pass
 

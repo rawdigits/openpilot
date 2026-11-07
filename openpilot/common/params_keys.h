@@ -279,6 +279,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
     {"RivianFollowLevel", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, INT, "0"}},  // Rivian truck follow level 1-4 from the TCM bridge, 0 = none
     {"TrafficSignOffset", {PERSISTENT | BACKUP, INT, "1"}},  // Rivian sign speed offset: 0=off, 1/2/3 = +5/10/15 %
+    {"RivianButtonSource", {PERSISTENT | BACKUP, INT, "0"}},  // Rivian set speed / gap owner: 0=Auto, 1=Comma (kit wheel buttons), 2=Bridge
+    {"RivianScrollInvert", {PERSISTENT | BACKUP, BOOL, "0"}},  // Rivian wheel scroll: 0 = counter up is farther, 1 = closer
     {"SpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "3"}},
     {"SpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "0"}},
 

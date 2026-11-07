@@ -161,7 +161,8 @@ class TestRivianBridge(unittest.TestCase):
         buttons = self.parsers[Bus.alt].vl["WheelButtons_Fwd"]
         buttons["RightButton_RightClick"] = 2
         ret, _ = self.cs.update(self.parsers)
-        dash_target = 25. + (CV.KPH_TO_MS if metric else CV.MPH_TO_MS)
+        # yeet-angle-standalone: the bridge has a target, so it alone applies the press (no double handling)
+        dash_target = 25.
         self.assertAlmostEqual(ret.cruiseState.speed, dash_target * 0.96, places=5)
         self.assertAlmostEqual(ret.cruiseState.speedCluster, dash_target, places=5)
         buttons["RightButton_RightClick"] = 0
@@ -254,17 +255,18 @@ class TestRivianBridge(unittest.TestCase):
     ret, _ = self.cs.update(self.parsers)
     self.assertEqual(ret.cruiseState.speed, 27.)
 
-  def test_kit_speed_buttons_and_stalk_still_work(self):
+  def test_kit_speed_buttons_suppressed_stalk_still_works(self):
+    # yeet-angle-standalone: with a fresh bridge target the wheel buttons no longer change the set speed themselves
     self.engage()
     self.poll()
     self.cs.update(self.parsers)
     buttons = self.parsers[Bus.alt].vl["WheelButtons_Fwd"]
     buttons["RightButton_RightClick"] = 2
     ret, _ = self.cs.update(self.parsers)
-    self.assertAlmostEqual(ret.cruiseState.speed, 25. + 1 / 3.6, places=5)
+    self.assertAlmostEqual(ret.cruiseState.speed, 25., places=5)
     buttons["RightButton_RightClick"] = 0
     ret, _ = self.cs.update(self.parsers)
-    self.assertAlmostEqual(ret.cruiseState.speed, 25. + 1 / 3.6, places=5)
+    self.assertAlmostEqual(ret.cruiseState.speed, 25., places=5)
     self.parsers[Bus.pt].vl["VDM_AdasSts"]["VDM_UserAdasRequest"] = 3
     self.parsers[Bus.adas].vl["Cluster"]["Cluster_VehicleSpeed"] = 108
     ret, _ = self.cs.update(self.parsers)
