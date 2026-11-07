@@ -42,8 +42,8 @@ class CarController(CarControllerBase, MadsCarController):
       self.apply_torque_last = apply_torque
       can_sends.append(create_lka_steering(self.packer, self.frame, CS.acm_lka_hba_cmd, apply_torque, CC.enabled, self.erc.toi_act_cmd, self.mads))
 
-      can_sends.append(create_angle_steering(self.packer, self.frame, self.erc.apply_angle_last, self.erc.angle_active))
-      feature_status = (1 if self.erc.torque_active else 2) if self.mads.lat_active else 0
+      can_sends.append(create_angle_steering(self.packer, self.frame, self.erc.apply_angle_last, self.erc.eac_request))
+      feature_status = (2 if self.erc.eac_request else 1) if self.mads.lat_active else 0
       can_sends.append(create_acm_status(self.packer, self.frame, feature_status))
     else:
       lat_active = self.mads.lat_active and abs(CS.out.steeringAngleDeg) < MAX_STEERING_ANGLE
