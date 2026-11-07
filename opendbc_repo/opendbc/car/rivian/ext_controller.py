@@ -6,6 +6,8 @@ from opendbc.car.lateral import (
   apply_driver_steer_torque_limits, common_fault_avoidance,
   apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm,
 )
+from opendbc.car.carlog import carlog
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.values import CarControllerParams as CCP
 from opendbc.car.vehicle_model import VehicleModel
 
@@ -34,6 +36,19 @@ PRESENCE_MIN_FRAMES = 30      # frames above threshold to latch (0.3s)
 PRESENCE_HOLD_FRAMES = 100    # latch hold (1.0s)
 HANDS_OFF_EXIT_FRAMES = 75    # hands-off time before handing back to angle (0.75s)
 EAC_RECOVER_FRAMES = 15       # angle frames with the EPAS EAC not active before falling back to torque
+
+# the EPAS inhibits EAC (EacStatus 0) after a drop and stays there while ACM_EacEnabled is 0,
+# so from torque we periodically request angle again at the measured wheel angle
+EAC_PROBE_FRAMES = 50              # angle request window per retry (0.5s)
+EAC_PROBE_MAX_RATE = 2.0           # deg/s, wheel settled enough to start angle where it is
+EAC_PROBE_MAX_GAP = 0.5            # deg, sent angle vs wheel, the jerk limit lets the request trail a moving wheel
+EAC_RETRY_INTERVAL_FRAMES = 300    # wait after a failed retry (3s), doubles per failure
+EAC_RETRY_MAX_INTERVAL_FRAMES = 1200  # up to 12s
+EAC_STABLE_FRAMES = 1000           # EAC active this long (10s) resets the retry backoff
+
+# EacErrorCode 11 EPAS_Vehspd_Max_Thd_Err dropped EAC at ~101 and 104 mph, hand to torque just before
+EAC_MAX_SPEED = 160. * CV.KPH_TO_MS   # 99.4 mph
+EAC_REARM_SPEED = 155. * CV.KPH_TO_MS  # 96.3 mph
 
 # blip the TOI request bit at high angle so the EPAS does not latch ToiFlt
 TOI_MAX_ANGLE_DEG = 90
@@ -84,6 +99,17 @@ class ExternalController:
     self.torque_active_frames = 0
     self.lat_active_last = False
     self.eac_dead_frames = 0
+    self.overspeed = False
+
+    # angle retry from torque while the EPAS sits inhibited
+    self.eac_probe_frames = 0  # frames into the current retry, 0 when not retrying
+    self.eac_retry_wait = 0
+    self.eac_retry_interval = EAC_RETRY_INTERVAL_FRAMES
+    self.eac_retries = 0
+    self.eac_stable_frames = 0
+    self.eac_active_frames = 0  # consecutive frames on angle with the EPAS active, for the drop log
+    # ACM_EacEnabled, angle_active or retrying
+    self.eac_request = False
 
     # angle command
     self.apply_angle_last = 0.0
@@ -155,6 +181,20 @@ class ExternalController:
     self.hands_on = wheel_touch or torsion or CS.hands_on_level > 1
     self.hands_off_frames = 0 if self.hands_on or presence else self.hands_off_frames + 1
 
+  def _handback_ok(self, CS, gap: float) -> bool:
+    # hands off and the wheel settled near the commanded angle, inside what the EPAS and panda accept
+    if self.torque_active_frames < MIN_TORQUE_FRAMES or self.hands_off_frames < HANDS_OFF_EXIT_FRAMES or self.overspeed:
+      return False
+    fw_max = float(np.interp(CS.out.vEgoRaw, EPAS_FW_MAX_ANGLE_BP, EPAS_FW_MAX_ANGLE_V)) * EPAS_FW_ANGLE_MARGIN
+    # no handoff to an angle the ISO lat-accel envelope won't let us command, panda would block it
+    iso_max = get_max_angle_vm(max(CS.out.vEgoRaw, 1.0), self.VM_safety, CCP)
+    in_envelope = abs(CS.out.steeringAngleDeg) < min(fw_max, HANDOFF_MAX_ANGLE_DEG, iso_max)
+    # only once the wheel motion fits the EPAS rate budget
+    thr_dps = float(np.interp(CS.out.vEgoRaw, EPAS_FW_RATE_BP, EPAS_FW_RATE_V)) * 100.0
+    lo, hi = self.rate_budget.bounds(thr_dps, EPAS_FW_RATE_MARGIN)
+    rate_settled = lo <= CS.out.steeringAngleDeg <= hi and abs(CS.out.steeringRateDeg) < UNWIND_HANDOFF_RATE
+    return in_envelope and rate_settled and gap < HANDOFF_EXIT_DEG
+
   def _update_torque_active(self, CS, lat_active: bool, desired_angle: float):
     self.torque_active_frames = self.torque_active_frames + 1 if self.torque_active else 0
 
@@ -165,10 +205,22 @@ class ExternalController:
     # how far the wheel is from the angle openpilot wants
     gap = abs(desired_angle - CS.out.steeringAngleDeg)
 
+    if CS.out.vEgoRaw > EAC_MAX_SPEED and not self.overspeed:
+      self.overspeed = True
+      carlog.warning("rivian eac: above %.1f m/s, angle handed to torque", EAC_MAX_SPEED)
+    elif CS.out.vEgoRaw < EAC_REARM_SPEED and self.overspeed:
+      self.overspeed = False
+      carlog.warning("rivian eac: below %.1f m/s, angle may re-arm", EAC_REARM_SPEED)
+
+    handback_ok = self.torque_active and self._handback_ok(CS, gap)
+
     if not lat_active:
       self.torque_active = False
     # enter torque the moment the driver touches the wheel, which is when the EPAS drops angle control
     elif self.hands_on and CS.out.steeringPressed:
+      self.torque_active = True
+    # the EPAS drops angle above its speed threshold (EacErrorCode 11), hand to torque before it does
+    elif self.overspeed:
       self.torque_active = True
     # EPAS lost angle and won't recover, torque re-arms it
     elif self.eac_dead_frames >= EAC_RECOVER_FRAMES:
@@ -176,18 +228,22 @@ class ExternalController:
     # fresh engage while EPAS is not ready yet
     elif not self.lat_active_last and not epas_ready:
       self.torque_active = True
-    # hand back to angle once hands off and the wheel is settled near the commanded angle
-    elif self.torque_active and self.torque_active_frames >= MIN_TORQUE_FRAMES and self.hands_off_frames >= HANDS_OFF_EXIT_FRAMES and epas_ready:
-      fw_max = float(np.interp(CS.out.vEgoRaw, EPAS_FW_MAX_ANGLE_BP, EPAS_FW_MAX_ANGLE_V)) * EPAS_FW_ANGLE_MARGIN
-      # no handoff to an angle the ISO lat-accel envelope won't let us command, panda would block it
-      iso_max = get_max_angle_vm(max(CS.out.vEgoRaw, 1.0), self.VM_safety, CCP)
-      in_envelope = abs(CS.out.steeringAngleDeg) < min(fw_max, HANDOFF_MAX_ANGLE_DEG, iso_max)
-      # only once the wheel motion fits the EPAS rate budget
-      thr_dps = float(np.interp(CS.out.vEgoRaw, EPAS_FW_RATE_BP, EPAS_FW_RATE_V)) * 100.0
-      lo, hi = self.rate_budget.bounds(thr_dps, EPAS_FW_RATE_MARGIN)
-      rate_settled = lo <= CS.out.steeringAngleDeg <= hi and abs(CS.out.steeringRateDeg) < UNWIND_HANDOFF_RATE
-      if in_envelope and rate_settled and gap < HANDOFF_EXIT_DEG:
-        self.torque_active = False
+    # hand back to angle once hands off and the wheel is settled near the commanded angle,
+    # when the EPAS is available or a retry brought it straight to active
+    elif handback_ok and (epas_ready or (self.eac_probe_frames > 0 and eac_active)):
+      self.torque_active = False
+
+    # log every EPAS drop while on angle, to find why it releases 2 -> 1 with err 0 shortly after engage (#10)
+    on_angle = lat_active and not self.torque_active
+    if on_angle and eac_active:
+      self.eac_active_frames += 1
+    elif self.eac_active_frames > 0:
+      if on_angle:
+        carlog.warning("rivian eac: drop 2 -> %d err %d after %d frames active, v %.1f, wheel %.1f rate %.1f, sent %.1f desired %.1f, "
+                       "torque %.2f hands_on_level %d", CS.eac_status, CS.eac_error_code, self.eac_active_frames, CS.out.vEgoRaw,
+                       CS.out.steeringAngleDeg, CS.out.steeringRateDeg, self.apply_angle_last, desired_angle, CS.out.steeringTorque,
+                       CS.hands_on_level)
+      self.eac_active_frames = 0
 
     # count consecutive frames we are trying to steer on angle but the EPAS EAC is not active
     if lat_active and not self.torque_active and not eac_active:
@@ -195,19 +251,59 @@ class ExternalController:
     else:
       self.eac_dead_frames = 0
 
+    # retry angle while the EPAS is inhibited without an error, only from a settled, hands-off torque state
+    probe_ok = (lat_active and self.torque_active and handback_ok and not CS.out.steeringPressed and
+                abs(CS.out.steeringRateDeg) < EAC_PROBE_MAX_RATE and CS.eac_error_code == 0 and
+                abs(self.apply_angle_last - CS.out.steeringAngleDeg) < EAC_PROBE_MAX_GAP)
+    self._update_eac_probe(CS, lat_active, probe_ok, eac_active)
+
     self.lat_active_last = lat_active
+
+  def _eac_backoff(self):
+    self.eac_retries += 1
+    self.eac_retry_wait = self.eac_retry_interval
+    self.eac_retry_interval = min(self.eac_retry_interval * 2, EAC_RETRY_MAX_INTERVAL_FRAMES)
+
+  def _update_eac_probe(self, CS, lat_active: bool, probe_ok: bool, eac_active: bool):
+    self.eac_retry_wait = max(self.eac_retry_wait - 1, 0)
+    self.eac_stable_frames = self.eac_stable_frames + 1 if lat_active and not self.torque_active and eac_active else 0
+
+    if lat_active and not self.torque_active and self.eac_probe_frames > 0:
+      carlog.warning("rivian eac: angle re-armed after %d retries (%d frames)", self.eac_retries + 1, self.eac_probe_frames)
+      # a re-arm counts as a retry until angle holds, if the EPAS drops it again the next retry waits
+      self._eac_backoff()
+
+    # the backoff only resets on disengage or once angle has held, so a flapping EPAS stays rate limited
+    if not lat_active or self.eac_stable_frames >= EAC_STABLE_FRAMES:
+      self.eac_retries = 0
+      self.eac_retry_interval = EAC_RETRY_INTERVAL_FRAMES
+
+    if not lat_active or not self.torque_active:
+      self.eac_probe_frames = 0
+    elif self.eac_probe_frames > 0:
+      if not probe_ok or CS.eac_status == 4 or self.eac_probe_frames >= EAC_PROBE_FRAMES:
+        carlog.warning("rivian eac: retry %d failed, EacStatus %d err %d after %d frames, next in %d frames",
+                       self.eac_retries + 1, CS.eac_status, CS.eac_error_code, self.eac_probe_frames, self.eac_retry_interval)
+        self.eac_probe_frames = 0
+        self._eac_backoff()
+      else:
+        self.eac_probe_frames += 1
+    elif probe_ok and CS.eac_status == 0 and self.eac_retry_wait == 0:
+      self.eac_probe_frames = 1
 
   def _update_angle(self, CS, lat_active: bool, desired_angle: float):
     self.angle_active = lat_active and not self.torque_active
+    self.eac_request = self.angle_active or self.eac_probe_frames > 0
 
-    apply_angle = desired_angle
+    # a retry holds the wheel where torque has it, so the EPAS taking over is not a step
+    apply_angle = desired_angle if self.angle_active else CS.out.steeringAngleDeg
 
     # use future v_ego so the jerk limit ramps the angle down before the lat-accel envelope shrinks
     v_lookahead = max(CS.out.vEgoRaw + max(CS.out.aEgo, 0.0), 1.0)
     apply_angle = apply_steer_angle_limits_vm(apply_angle, self.apply_angle_last, v_lookahead,
-                                              CS.out.steeringAngleDeg, self.angle_active, CCP, self.VM_safety)
+                                              CS.out.steeringAngleDeg, self.eac_request, CCP, self.VM_safety)
 
-    if self.angle_active:
+    if self.eac_request:
       # EPAS absolute envelope
       fw_max = float(np.interp(CS.out.vEgoRaw, EPAS_FW_MAX_ANGLE_BP, EPAS_FW_MAX_ANGLE_V)) * EPAS_FW_ANGLE_MARGIN
       apply_angle = float(np.clip(apply_angle, -fw_max, fw_max))
