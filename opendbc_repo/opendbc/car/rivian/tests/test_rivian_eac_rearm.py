@@ -83,7 +83,7 @@ class TestRivianEacRearm(unittest.TestCase):
     for msg in msgs:
       self.assertTrue(self.safety.safety_rx_hook(msg))
 
-  def _step(self, v_ego, desired=WHEEL, hands_on=False):
+  def _step(self, v_ego, desired=WHEEL, hands_on=False, lat_active=True):
     CS = self.CI.CS
     CS.out.vEgoRaw = CS.out.vEgo = v_ego
     CS.out.aEgo = 0.
@@ -99,7 +99,7 @@ class TestRivianEacRearm(unittest.TestCase):
     self.frame += 1
     self.safety.set_timer(self.frame * 10000)  # 100 Hz
 
-    CC = structs.CarControl(enabled=True, latActive=True)
+    CC = structs.CarControl(enabled=lat_active, latActive=lat_active)
     CC.actuators.steeringAngleDeg = desired
     CC.actuators.torque = -0.2
     _, can_sends = self.CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
@@ -216,6 +216,26 @@ class TestRivianEacRearm(unittest.TestCase):
     gaps = [b - a for a, b in zip(starts, starts[1:], strict=False)]
     self.assertTrue(all(g >= ec.EAC_RETRY_INTERVAL_FRAMES for g in gaps))
     self.assertLessEqual(len(starts), 2 + 6000 // ec.EAC_RETRY_MAX_INTERVAL_FRAMES)
+
+  def test_engage_within_epas_limits(self):
+    # 2026-11-07 route 000000c9--d0dbc1edaa: EacStatus 2 -> 1 err 0 1.4 s after an engage at 64 mph. The engage request
+    # itself starts at the wheel and stays inside the EPAS rate window and panda's jerk limit, whatever the plan wants
+    v = 64. * CV.MPH_TO_MS
+    step = ec.get_max_angle_delta_vm(v, self.erc.VM_safety, ec.CCP)
+    window = float(ec.np.interp(v, ec.EPAS_FW_RATE_BP, ec.EPAS_FW_RATE_V)) * 100. * ec._RateBudget.WINDOW_TIME_S
+    for desired in (WHEEL, 0., 5., -10.):
+      with self.subTest(desired=desired):
+        self.setUp()
+        self._run(100, v, desired=desired, lat_active=False)  # disengaged, the controller tracks the wheel
+        log = self._run(300, v, desired=desired)
+        self.assertTrue(log[0]["enabled"])
+        self.assertEqual(log[0]["feature"], 2)
+        self.assertLessEqual(abs(log[0]["angle"] - WHEEL), step + 0.1)
+        self.assertTrue(all(f["angle_active"] for f in log))
+        for a, b in zip(log, log[1:], strict=False):
+          self.assertLessEqual(abs(b["angle"] - a["angle"]), step + 0.1 + 1e-6)
+        for i in range(len(log) - ec._RateBudget.WINDOW_USER_FRAMES):
+          self.assertLess(abs(log[i + ec._RateBudget.WINDOW_USER_FRAMES]["angle"] - log[i]["angle"]), window)
 
   def test_no_retry_hands_on(self):
     self._drop_at_101()

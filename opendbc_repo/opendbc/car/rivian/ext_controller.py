@@ -107,6 +107,7 @@ class ExternalController:
     self.eac_retry_interval = EAC_RETRY_INTERVAL_FRAMES
     self.eac_retries = 0
     self.eac_stable_frames = 0
+    self.eac_active_frames = 0  # consecutive frames on angle with the EPAS active, for the drop log
     # ACM_EacEnabled, angle_active or retrying
     self.eac_request = False
 
@@ -231,6 +232,18 @@ class ExternalController:
     # when the EPAS is available or a retry brought it straight to active
     elif handback_ok and (epas_ready or (self.eac_probe_frames > 0 and eac_active)):
       self.torque_active = False
+
+    # log every EPAS drop while on angle, to find why it releases 2 -> 1 with err 0 shortly after engage (#10)
+    on_angle = lat_active and not self.torque_active
+    if on_angle and eac_active:
+      self.eac_active_frames += 1
+    elif self.eac_active_frames > 0:
+      if on_angle:
+        carlog.warning("rivian eac: drop 2 -> %d err %d after %d frames active, v %.1f, wheel %.1f rate %.1f, sent %.1f desired %.1f, "
+                       "torque %.2f hands_on_level %d", CS.eac_status, CS.eac_error_code, self.eac_active_frames, CS.out.vEgoRaw,
+                       CS.out.steeringAngleDeg, CS.out.steeringRateDeg, self.apply_angle_last, desired_angle, CS.out.steeringTorque,
+                       CS.hands_on_level)
+      self.eac_active_frames = 0
 
     # count consecutive frames we are trying to steer on angle but the EPAS EAC is not active
     if lat_active and not self.torque_active and not eac_active:

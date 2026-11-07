@@ -59,6 +59,32 @@ threshold only costs angle control between 99.4 and ~101 mph.
 **Logs.** carlog (cloudlog) warnings: `rivian eac: above/below ...`, `rivian eac: retry N failed, EacStatus S err E
 after F frames, next in W frames`, `rivian eac: angle re-armed after N retries`.
 
+## EacStatus 2 -> 1 (err 0) shortly after engage
+
+2026-11-07, after a vehicle reset, route `000000c9--d0dbc1edaa` seg 0: engage at 64 mph t=24.0 s -> 2, then 2 -> 1 err 0
+at 25.4 s with no driver press, torque fallback, handback at 57.8 s. Again 2 -> 1 at 63.6 s, back to 2 at 65.2 s.
+
+What the code does at engage (checked in `test_engage_within_epas_limits`, real CarController + libsafety, 64 mph, plan
+equal to the wheel and 2 / 5 / 8 deg off it):
+- `ACM_EacEnabled` 1 and `ACM_FeatureStatus` 2 go out together on the first lat-active frame, angle within one jerk
+  step (0.27 deg at 64 mph) of the measured wheel. Disengaged, the sent angle is the measured angle.
+- Afterwards every frame stays inside panda's jerk limit and the sent angle never moves more than the EPAS's own rate
+  window (0.18 deg/frame x 16 frames at >= 37 mph, 0.94 margin) allows.
+
+So no step, rate or sequencing problem shows up in our command. The EPAS reports err 0, so it names no reason, and
+1 (Available) means it gave control back and would take it again. Not explained by the code; candidates that need the
+rlog: the hands-on level (`EPAS_HandsOnLevel`) or torsion bar torque around 25.4 s, a `ACM_SteeringAngleRequest` vs
+`EPAS_InternalSas` gap the EPAS counts as a steady-state error without publishing it, or something in the bus traffic
+from the kit at that moment.
+
+Debounce: not changed. With EacStatus 1 the EPAS does not steer, so waiting longer than `EAC_RECOVER_FRAMES` (0.15 s)
+before torque means no steering at all for that time at highway speed. The second drop shows the cost is small (back on
+angle 1.6 s later). The 32 s until the first handback is the bigger problem, but it needs the handback conditions from the
+log (most likely hands-on via the capacitive sensor or presence latch, or the wheel outside 15 deg of the plan).
+
+Every drop while on angle now logs `rivian eac: drop 2 -> S err E after N frames active, v, wheel, rate, sent, desired,
+torque, hands_on_level`, so the next drive shows what the EPAS saw.
+
 ## Panda safety
 
 Unchanged. `rivian.h` checks 0x110 with `steer_angle_cmd_checks_vm(desired_angle, ACM_EacEnabled)`:
