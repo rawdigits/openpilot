@@ -1,16 +1,15 @@
-"""yeet-angle-standalone: RivianButtonSource (Auto / Comma / Bridge) and the directional scroll-wheel gap."""
-import io
-import json
-import threading
+"""yeet-angle-standalone: RivianButtonSource (Auto / Comma / Bridge) and the directional scroll-wheel gap.
+yeet-angle-bridged: the Params reads and writes are rivianbridged's (test_rivianbridged.py), card publishes the level."""
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.rivian import rivian_bridge
+from opendbc.car.carlog import carlog
 from opendbc.car.rivian.carstate import CarState
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.rivian_bridge import ButtonSource, RivianBridge
+from opendbc.car.rivian.tests.test_rivian_bridge import poll
 from opendbc.car.rivian.values import CAR
 from opendbc.sunnypilot.car.rivian.carstate_ext import BUTTONS_TIMEOUT_FRAMES, scroll_delta
 
@@ -19,8 +18,7 @@ GAP = structs.CarState.ButtonEvent.Type.gapAdjustCruise
 
 class TestRivianButtonSource(unittest.TestCase):
   def setUp(self):
-    self.params = Mock(spec=["put"])
-    self.bridge = RivianBridge(params=self.params, start=False)
+    self.bridge = RivianBridge()
     fingerprint = gen_empty_fingerprint()
     fingerprint[0][0x321] = 8  # Gen1
     fingerprint[1].update({0x1310: 8, 0x131a: 8})  # angle + longitudinal kit
@@ -39,9 +37,7 @@ class TestRivianButtonSource(unittest.TestCase):
     self.parsers[Bus.adas].vl["Cluster"]["Cluster_VehicleSpeed"] = dash_speed * CV.MS_TO_KPH
 
   def poll(self, **state):
-    data = {"stale": False, "set_speed_ms": 25., "follow_personality": 1, **state}
-    with patch.object(rivian_bridge.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(data).encode())):
-      self.bridge._poll_once()
+    poll(self.bridge, **state)
 
   def engage(self, enabled=True):
     self.parsers[Bus.cam].vl["ACM_Status"]["ACM_FeatureStatus"] = int(enabled)
@@ -56,26 +52,21 @@ class TestRivianButtonSource(unittest.TestCase):
     vl_all.clear()
     if received:
       vl_all["RightButton_Scroll"] = [self.buttons["RightButton_Scroll"]]
-    ret, _ = self.cs.update(self.parsers)
+    ret, self.ret_sp = self.cs.update(self.parsers)
     return ret
 
   def gap_events(self, ret):
     return [b for b in ret.buttonEvents if b.type == GAP]
 
-  def run_poll_thread_once(self):
-    worker = threading.Thread(target=lambda: (self.bridge._sync_personality(), self.bridge._sync_follow_level()))
-    worker.start()
-    worker.join(timeout=2)
-    self.assertFalse(worker.is_alive())
-
-  def writes(self, key):
-    return [c.args[1] for c in self.params.put.call_args_list if c.args[0] == key]
+  def published(self):
+    """What carStateSP carries for rivianbridged to write: (comma owns the gap, level)."""
+    return self.ret_sp.rivianCommaGap, self.ret_sp.rivianCommaFollowLevel
 
   # *** source selection ***
 
   def test_auto_with_forwarded_buttons_is_comma(self):
     self.poll()
-    with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
+    with self.assertLogs(carlog, "WARNING") as logs:
       self.step(scroll=10)
     self.assertEqual(self.cs.button_source, "comma")
     self.assertTrue(self.bridge.comma_gap)
@@ -105,7 +96,7 @@ class TestRivianButtonSource(unittest.TestCase):
     for _ in range(BUTTONS_TIMEOUT_FRAMES):
       self.step(received=False)
     self.assertEqual(self.cs.button_source, "comma")  # within ~1 s
-    with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
+    with self.assertLogs(carlog, "WARNING") as logs:
       self.step(received=False)
     self.assertEqual(self.cs.button_source, "bridge")
     self.assertIn("source=bridge reason=auto, no forwarded buttons", logs.output[-1])
@@ -130,23 +121,11 @@ class TestRivianButtonSource(unittest.TestCase):
   def test_forced_comma_without_buttons_falls_back_once(self):
     self.bridge.button_source = ButtonSource.COMMA
     self.poll()
-    with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
+    with self.assertLogs(carlog, "WARNING") as logs:
       for _ in range(50):
         self.step(scroll=255, received=False)
     self.assertEqual(self.cs.button_source, "bridge")
     self.assertEqual(logs.output, ["WARNING:carlog:rivian buttons: source=bridge reason=comma selected but no forwarded buttons"])
-
-  def test_source_param_read_from_poll_thread(self):
-    params = Mock(spec=["put", "get", "get_bool"])
-    params.get.side_effect = lambda key, return_default=False: {"RivianButtonSource": 2, "TrafficSignOffset": 1,
-                                                               "LongitudinalPersonality": 0}[key]
-    params.get_bool.side_effect = lambda key: key == "RivianScrollInvert"
-    bridge = RivianBridge(params=params, start=False)
-    bridge._read_button_params()
-    self.assertEqual((bridge.button_source, bridge.scroll_invert, bridge.personality_param), (ButtonSource.BRIDGE, True, 0))
-    params.get.side_effect = lambda key, return_default=False: {"RivianButtonSource": 7, "LongitudinalPersonality": None}[key]
-    bridge._read_button_params()  # invalid values keep the last good ones
-    self.assertEqual((bridge.button_source, bridge.personality_param), (ButtonSource.BRIDGE, 0))
 
   # *** set speed ***
 
@@ -253,7 +232,7 @@ class TestRivianButtonSource(unittest.TestCase):
 
   def test_first_sample_and_invalid_are_not_steps(self):
     self.poll(follow_level=2)
-    with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
+    with self.assertLogs(carlog, "WARNING") as logs:
       self.step(scroll=200)  # first sample: reference only
       self.step(scroll=255)  # invalid
       self.step(scroll=200)
@@ -268,7 +247,7 @@ class TestRivianButtonSource(unittest.TestCase):
           self.setUp()
           self.bridge.scroll_invert = invert
           self.comma_at_level(2, scroll=start)
-          with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
+          with self.assertLogs(carlog, "WARNING") as logs:
             ret = self.step(scroll=scroll)
           want = inverted if invert else normal
           self.assertEqual(self.bridge.comma_follow_level, want)
@@ -287,33 +266,25 @@ class TestRivianButtonSource(unittest.TestCase):
     self.step(scroll=240)  # a multi-step jump still clamps
     self.assertEqual(self.bridge.comma_follow_level, 1)
 
-  def test_comma_writes_level_and_personality_like_the_bridge(self):
+  def test_comma_publishes_level_for_rivianbridged(self):
+    # rivianbridged writes it (and its personality) like the bridge's: test_rivianbridged.py
     self.comma_at_level(2)
-    # LongitudinalPersonality written on change only: levels 3 and 4 share personality 2
-    for scroll, level, personalities in ((101, 3, [2]), (102, 4, []), (101, 3, []), (100, 2, [1]), (99, 1, [0])):
+    self.assertEqual(self.published(), (True, 2))
+    for scroll, level in ((101, 3), (102, 4), (101, 3), (100, 2), (99, 1)):
       with self.subTest(level=level):
-        self.params.reset_mock()
         self.step(scroll=scroll)
-        self.params.put.assert_not_called()  # no I/O in the control loop
-        self.run_poll_thread_once()
-        self.assertEqual(self.writes("RivianFollowLevel"), [level])
-        self.assertEqual(self.writes("LongitudinalPersonality"), personalities)
-    # the bridge's own level and personality are ignored while Comma owns the gap
-    self.params.reset_mock()
+        self.assertEqual(self.published(), (True, level))
+    # the bridge's own level is ignored while Comma owns the gap
     self.poll(follow_level=4, follow_personality=2)
     self.step(scroll=99)
-    self.run_poll_thread_once()
-    self.assertEqual(self.writes("RivianFollowLevel"), [])
-    self.assertEqual(self.writes("LongitudinalPersonality"), [])
+    self.assertEqual(self.published(), (True, 1))
 
   def test_comma_level_kept_without_bridge(self):
     self.poll(stale=True)
     self.bridge.personality_param = 1
     self.step(scroll=10)
     self.step(scroll=11)
-    self.run_poll_thread_once()
-    self.assertEqual(self.writes("RivianFollowLevel"), [3])
-    self.assertEqual(self.writes("LongitudinalPersonality"), [2])
+    self.assertEqual(self.published(), (True, 3))
 
   def test_no_gap_event_in_comma(self):
     self.comma_at_level(2)
@@ -332,13 +303,12 @@ class TestRivianButtonSource(unittest.TestCase):
   def test_back_to_bridge_restores_its_level(self):
     self.comma_at_level(2)
     self.step(scroll=101)
-    self.run_poll_thread_once()
+    self.assertEqual(self.published(), (True, 3))
     self.bridge.button_source = ButtonSource.BRIDGE
-    self.params.reset_mock()
     self.step(scroll=101)
     self.assertEqual(self.bridge.comma_follow_level, 0)
-    self.run_poll_thread_once()
-    self.assertEqual(self.writes("RivianFollowLevel"), [2])
+    # rivianbridged writes the bridge's level 2 again once the comma no longer owns the gap
+    self.assertEqual(self.published(), (False, 0))
 
 
 if __name__ == "__main__":

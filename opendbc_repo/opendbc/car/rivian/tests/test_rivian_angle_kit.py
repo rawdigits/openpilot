@@ -1,5 +1,4 @@
 import os
-import time
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +10,7 @@ from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.car_helpers import get_car
 from opendbc.car.rivian.carcontroller import MAX_STEERING_ANGLE
-from opendbc.car.rivian.rivian_bridge import RivianBridge
+from opendbc.car.rivian.rivian_bridge import BridgeValues, RivianBridge
 from opendbc.car.rivian.values import CAR, CarControllerParams, RivianFlags, RivianSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
 
@@ -34,7 +33,7 @@ def fake_can(angle_kit: bool, long_kit: bool = False):
 def startup(angle_kit: bool, long_kit: bool = False, alpha_long: bool = False):
   """Fingerprint and build the interface the way card does at startup, from fake CAN."""
   packets = fake_can(angle_kit, long_kit)
-  bridge = RivianBridge(start=False)
+  bridge = RivianBridge()
   with patch.dict(os.environ, {"SKIP_FW_QUERY": "1"}), patch("opendbc.car.rivian.carstate.RivianBridge", return_value=bridge):
     CI = get_car(lambda wait_for_one=False: packets, lambda msgs: None, lambda obd: None, alpha_long, False,
                  fixed_fingerprint=CAR.RIVIAN_R1)
@@ -84,8 +83,7 @@ class TestRivianAngleKitDetection(unittest.TestCase):
     # set speed and follow distance come from the Rivian bridge, there are no forwarded kit buttons
     CI = startup(angle_kit=False)
     bridge = CI.CS.bridge
-    bridge.state = {"stale": False, "set_speed_ms": 30., "follow_personality": 2}
-    bridge._received_at = time.monotonic()
+    bridge.apply(BridgeValues(stale=False, set_speed_ms=30., follow_personality=2))
     self.assertNotIn(Bus.alt, CI.can_parsers)
     CI.can_parsers[Bus.pt].vl["ESP_Status"]["ESP_Vehicle_Speed"] = 24. * CV.MS_TO_KPH
     CI.can_parsers[Bus.adas].vl["Cluster"].update({"Cluster_Unit": 0, "Cluster_VehicleSpeed": 25. * CV.MS_TO_KPH})
@@ -93,7 +91,7 @@ class TestRivianAngleKitDetection(unittest.TestCase):
     cs, _ = CI.update([])
     self.assertAlmostEqual(cs.cruiseState.speedCluster, 30., places=5)
     self.assertAlmostEqual(cs.cruiseState.speed, 30. * 0.96, places=5)
-    self.assertEqual(bridge._requested_personality, 2)
+    self.assertEqual(bridge.bridge_personality, 2)
 
   def test_decided_at_startup(self):
     # the kit appearing on the bus mid-drive does not switch the controller

@@ -40,12 +40,12 @@ DM and cruise code is car-agnostic. In the Rivian interface/carstate code it app
 
 | # | Item (source commit) | Status | Where now / notes |
 |---|---|---|---|
-| 18 | HTTP `/state` poll at 0.3 s, 1 s timeout (opendbc `73b52d12`) | exact | `rivian_bridge.py` |
-| 19 | URL precedence repo root → `/data/rivian-bridge.conf` → `http://172.28.1.64:8082` (opendbc `0461cae2`, `bbc32445`; `57f98cd18`, `e1816b0b1`, `4e224e910`) | changed (Ryan 2026-11-05) | `rivian_bridge.py`. Ordered URL list, one per line: Nebula `http://192.168.4.34:8082` first, truck LAN `http://172.28.1.64:8082` fallback (root `rivian-bridge.conf` and `DEFAULT_URLS`). `/data/rivian-bridge.conf` now wins over the repo conf. Sticks to the last URL that answered; a failed poll moves to the next URL on the following poll (one 1 s timeout per poll at most). Each switch is logged once via carlog. Same change on yeetfollow and yeetfollow-19. |
+| 18 | HTTP `/state` poll at 0.3 s, 1 s timeout (opendbc `73b52d12`) | changed (yeet-angle-bridged) | `rivianbridged.py`: SSE `GET /stream` first (stale after 1 s without an event), `GET /state` polled every 0.1 s with a 1 s timeout on bridges without it; stale after 2 s polled. See BRIDGED.md. |
+| 19 | URL precedence repo root → `/data/rivian-bridge.conf` → `http://172.28.1.64:8082` (opendbc `0461cae2`, `bbc32445`; `57f98cd18`, `e1816b0b1`, `4e224e910`) | changed (Ryan 2026-11-05) | `rivian_bridge.py`. Ordered URL list, one per line: Nebula `http://192.168.4.34:8082` first, truck LAN `http://172.28.1.64:8082` fallback (root `rivian-bridge.conf` and `DEFAULT_URLS`). `/data/rivian-bridge.conf` now wins over the repo conf. Sticks to the last URL that answered; a failed poll moves to the next URL on the following poll (one 1 s timeout per poll at most). Each switch is logged once via carlog. Same change on yeetfollow and yeetfollow-19. yeet-angle-bridged: in `rivianbridged.py`, logged via cloudlog. |
 | 20 | Set speed from bridge, gas override held until stalk change (opendbc `73b52d12`; `e479033d0`) | exact (behavior) | `carstate.update_bridge`. Dash-speed frame and 0.01 m/s change threshold are Ryan's later yeet-angle fix `ec7776dea`, kept. |
 | 21 | Follow-distance sync every frame, independent of gas (opendbc `06f98b3b`; `2dbd4211c`) | exact | `carstate.update_bridge` |
 | 22 | Personality write off the 100 Hz path, dedup (opendbc `ccfd6b02`; `47f35174a`, `ecc563106`) | exact | bridge worker `_sync_personality` |
-| 23 | Poll thread off the RT cores, SCHED_OTHER (opendbc `ac45b65b`/`1545aa41`; `61bff41f7`) | exact | `_drop_rt_scheduling_for_this_thread` |
+| 23 | Poll thread off the RT cores, SCHED_OTHER (opendbc `ac45b65b`/`1545aa41`; `61bff41f7`) | changed (yeet-angle-bridged) | no thread in card: its own process `rivianbridged`, normal priority, cores 0-3. See BRIDGED.md. |
 | 24 | `MAX_SET_SPEED` 50 m/s (`5820e4547`) | exact | `carstate_ext.py` |
 | 25 | `MIN_SET_SPEED` 1 m/s (opendbc `390b77e8`) | different → ported | `carstate_ext.py` was 20 mph, now 1.0 m/s (dash) in both paths |
 | 26 | `V_CRUISE_MAX` 180 kph (`2acc7693c`, `0bdb1d183`) | exact | `cruise.py`, `cruise_ext.py`, opendbc `interfaces.py` |

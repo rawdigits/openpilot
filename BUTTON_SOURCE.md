@@ -11,7 +11,7 @@ Who owns set speed and follow gap. Param `RivianButtonSource` (Settings > Vehicl
 - Comma ignores the bridge's `set_speed_ms` and `follow_level` completely. Bridge `TrafficSignOffset` sign logic still applies.
 - Comma without forwarded buttons falls back to Bridge (logged once).
 - Comma gap: each `RightButton_Scroll` counter step (8-bit, wraps, 255 and the first sample ignored) moves the level by
-  one, no wrap at 1 / 4. Written by the bridge poll thread as `RivianFollowLevel` plus `LongitudinalPersonality`
+  one, no wrap at 1 / 4. Written by rivianbridged (from carStateSP) as `RivianFollowLevel` plus `LongitudinalPersonality`
   through `FOLLOW_LEVEL_PERSONALITY {1:0, 2:1, 3:2, 4:2}`, the same path as the bridge's levels. Start level: the fresh
   bridge's level, else `LongitudinalPersonality` (0→1, 1→2, 2→4).
 - `RivianScrollInvert` (bool, default off = counter up is farther). Unverified which way is which: every step is logged
@@ -19,5 +19,5 @@ Who owns set speed and follow gap. Param `RivianButtonSource` (Settings > Vehicl
 - Source changes are logged as `rivian buttons: source=comma|bridge reason=...`.
 
 Code: `opendbc_repo/opendbc/car/rivian/carstate.py` (`update_button_source`, `update_comma_follow_level`),
-`opendbc_repo/opendbc/sunnypilot/car/rivian/carstate_ext.py`, `rivian_bridge.py`. Tests:
+`opendbc_repo/opendbc/sunnypilot/car/rivian/carstate_ext.py`, `rivian_bridge.py`, `rivianbridged.py` (BRIDGED.md). Tests:
 `opendbc_repo/opendbc/car/rivian/tests/test_rivian_button_source.py`.

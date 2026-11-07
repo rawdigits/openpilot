@@ -1,9 +1,8 @@
-import time
 from unittest.mock import patch
 
 from opendbc.car import Bus, gen_empty_fingerprint
 from opendbc.car.rivian.interface import CarInterface
-from opendbc.car.rivian.rivian_bridge import RivianBridge
+from opendbc.car.rivian.rivian_bridge import BridgeValues, RivianBridge
 from opendbc.car.rivian.values import CAR
 from openpilot.cereal import messaging
 from openpilot.common.constants import CV
@@ -25,9 +24,8 @@ class TestRivianCruiseSpeed(OpenpilotTestCase):
     dash_target = 70. * CV.MPH_TO_MS
     ratio = 0.96
     true_target = dash_target * ratio
-    bridge = RivianBridge(start=False)
-    bridge.state = {"stale": False, "set_speed_ms": dash_target}
-    bridge._received_at = time.monotonic()
+    bridge = RivianBridge()
+    bridge.apply(BridgeValues(stale=False, set_speed_ms=dash_target))
     with patch("opendbc.car.rivian.carstate.RivianBridge", return_value=bridge):
       ci = CarInterface(cp, cp_sp)
     ci.can_parsers[Bus.pt].vl["ESP_Status"]["ESP_Vehicle_Speed"] = true_target * CV.MS_TO_KPH

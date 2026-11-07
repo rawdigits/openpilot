@@ -100,6 +100,10 @@ def uploader_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
 
   return always_run(started, params, CP)
 
+def rivian_bridge(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # yeet-angle-bridged: the TCM bridge, only where the Rivian CarState uses it (openpilot longitudinal)
+  return started and CP.brand == "rivian" and CP.openpilotLongitudinalControl
+
 def or_(*fns):
   return lambda *args: operator.or_(*(fn(*args) for fn in fns))
 
@@ -180,6 +184,9 @@ procs += [
 
   # locationd
   NativeProcess("locationd_llk", "openpilot/sunnypilot/selfdrive/locationd", ["./locationd"], only_onroad),
+
+  # Rivian TCM bridge, out of card (normal priority, background cores)
+  PythonProcess("rivianbridged", "openpilot.sunnypilot.selfdrive.car.rivianbridged", rivian_bridge),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):

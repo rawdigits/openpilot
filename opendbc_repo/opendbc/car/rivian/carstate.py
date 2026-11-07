@@ -26,6 +26,7 @@ class CarState(CarStateBase, CarStateExt):
     self.long_cmd_rejected_counter = 0
     self.long_cmd_rejected_updated = False
 
+    # yeet-angle-bridged: plain values from rivianbridged, set by card before each update (no I/O, no thread here)
     self.bridge = RivianBridge() if CP.openpilotLongitudinalControl else None
     self._last_bridge_speed_cluster = 0.
     self.sign_speed = 10.  # dash m/s, last valid traffic sign
@@ -140,6 +141,10 @@ class CarState(CarStateBase, CarStateExt):
       # The bridge supplies the absolute gap. Do not also cycle it from the
       # kit's forwarded scroll-wheel event; retain native buttons if offline.
       ret.buttonEvents = [b for b in ret.buttonEvents if b.type != structs.CarState.ButtonEvent.Type.gapAdjustCruise]
+    if self.bridge is not None:
+      # rivianbridged writes these to RivianFollowLevel / LongitudinalPersonality
+      ret_sp.rivianCommaGap = self.bridge.comma_gap
+      ret_sp.rivianCommaFollowLevel = self.bridge.comma_follow_level
 
     return ret, ret_sp
 
@@ -172,14 +177,14 @@ class CarState(CarStateBase, CarStateExt):
     self.suppress_button_speed = source == "bridge" and not self.bridge.stale and self.bridge.set_speed_ms > 0
 
   def update_comma_follow_level(self, steps: int) -> None:
-    """Comma: the scroll wheel moves the follow level 1-4 one per counter step, clamped. The bridge's poll thread
-    writes it to RivianFollowLevel and its personality to LongitudinalPersonality, as for the bridge's level."""
+    """Comma: the scroll wheel moves the follow level 1-4 one per counter step, clamped. Published in carStateSP,
+    rivianbridged writes it to RivianFollowLevel and its personality to LongitudinalPersonality, as for the bridge's level."""
     bridge = self.bridge
     if bridge is None:
       return
     level = bridge.comma_follow_level
     if level not in FOLLOW_LEVELS:
-      # start where the gap is: the fresh bridge's level, else LongitudinalPersonality once the poll thread read it
+      # start where the gap is: the fresh bridge's level, else LongitudinalPersonality once rivianbridged read it
       if not bridge.stale and bridge.follow_level in FOLLOW_LEVELS:
         level = bridge.follow_level
       elif bridge.personality_param in PERSONALITY_FOLLOW_LEVEL:
@@ -225,7 +230,7 @@ class CarState(CarStateBase, CarStateExt):
         if ret.cruiseState.enabled and target_cluster_ms > 0:
           self._last_bridge_speed_cluster = target_cluster_ms
       else:
-        self.bridge.request_personality(self.bridge.bridge_personality)
+        # rivianbridged writes the bridge's personality itself while it is fresh and the comma does not own the gap
         # Accept single mph/kph steps while ignoring floating-point noise.
         if ret.cruiseState.enabled and target_cluster_ms > 0 and abs(target_cluster_ms - self._last_bridge_speed_cluster) > 0.01:
           self._last_bridge_speed_cluster = target_cluster_ms

@@ -24,10 +24,16 @@ from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_cap
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from openpilot.sunnypilot.selfdrive.car.rivian_bridge_reader import RivianBridgeReader
 
 REPLAY = "REPLAY" in os.environ
 
 EventName = log.OnroadEvent.EventName
+
+# yeet-angle-bridged: log card stalls (automotive/openpilot#9), at most once per CARD_LATE_LOG_INTERVAL
+CARD_LATE_MS = 15.  # a cycle starting this much later than DT_CTRL after the previous one
+SENDCAN_GAP_MS = 25.  # between sendcan publishes
+CARD_LATE_LOG_INTERVAL = 1.
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
@@ -60,6 +66,54 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
     sendcan.send(can_list_to_can_capnp(msgs, msgtype='sendcan'))
 
   return can_recv, can_send
+
+
+class LatenessLog:
+  """cloudlog.event("card_late") when a cycle starts late or sendcan publishes are too far apart, rate limited with
+  a count of the suppressed ones."""
+  def __init__(self, clock=time.monotonic, log=cloudlog):
+    self._clock = clock
+    self._log = log
+    self.cycle_start: float | None = None
+    self.last_step_end = 0.
+    self.last_sendcan: float | None = None
+    self.prev_step_ms = 0.
+    self._last_log = -float('inf')
+    self.suppressed = 0
+
+  def start_cycle(self, can_strs: int) -> float:
+    now = self._clock()
+    if self.cycle_start is not None:
+      self.prev_step_ms = (self.last_step_end - self.cycle_start) * 1000.
+      late_ms = (now - self.cycle_start - DT_CTRL) * 1000.
+      if late_ms > CARD_LATE_MS:
+        self._report(now, "cycle", late_ms, can_strs=can_strs)
+    self.cycle_start = now
+    return now
+
+  def end_cycle(self) -> None:
+    self.last_step_end = self._clock()
+
+  def sendcan(self, sent: bool) -> None:
+    if not sent:
+      # not controlling (startup, carControl not alive): no gap to measure
+      self.last_sendcan = None
+      return
+    now = self._clock()
+    if self.last_sendcan is not None:
+      gap_ms = (now - self.last_sendcan) * 1000.
+      if gap_ms > SENDCAN_GAP_MS:
+        self._report(now, "sendcan", gap_ms)
+    self.last_sendcan = now
+
+  def _report(self, now: float, kind: str, ms: float, **kwargs) -> None:
+    if now - self._last_log < CARD_LATE_LOG_INTERVAL:
+      self.suppressed += 1
+      return
+    self._log.event("card_late", kind=kind, ms=round(ms, 1), prev_step_ms=round(self.prev_step_ms, 1),
+                    suppressed=self.suppressed, **kwargs)
+    self._last_log = now
+    self.suppressed = 0
 
 
 class Car:
@@ -185,6 +239,11 @@ class Car:
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
+    self.lateness = LatenessLog()
+
+    # yeet-angle-bridged: the Rivian TCM bridge runs in rivianbridged, card only reads its latest message
+    bridge = getattr(self.CI.CS, 'bridge', None)
+    self.rivian_bridge = RivianBridgeReader(bridge) if bridge is not None else None
 
     # log fingerprint in sentry
     sunnypilot_interfaces.log_fingerprint(self.CP)
@@ -193,7 +252,11 @@ class Car:
     """carState update loop, driven by can"""
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
+    self.lateness.start_cycle(len(can_strs))
     can_list = can_capnp_to_list(can_strs)
+
+    if self.rivian_bridge is not None:
+      self.rivian_bridge.update()
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
@@ -277,13 +340,15 @@ class Car:
       # signal pandad to switch to car safety mode
       self.params.put_bool("ControlsReady", True)
 
-    if self.sm.all_alive(['carControl']):
+    sent = self.sm.all_alive(['carControl'])
+    if sent:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
+    self.lateness.sendcan(sent)
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
@@ -294,10 +359,13 @@ class Car:
                    self.sm.seen['onroadEvents'])
     if not self.CP.passive and initialized:
       self.controls_update(CS, self.sm['carControl'], self.sm['carControlSP'])
+    else:
+      self.lateness.sendcan(False)
 
     self.initialized_prev = initialized
     self.CS_prev = CS
     self.CS_SP_prev = CS_SP
+    self.lateness.end_cycle()
 
   def params_thread(self, evt):
     while not evt.is_set():

@@ -1,25 +1,41 @@
-import io
-import json
-import tempfile
-import threading
-import time
+"""Rivian CarState with the TCM bridge values. yeet-angle-bridged: the HTTP side and the Params writes are in
+rivianbridged (openpilot/sunnypilot/selfdrive/car/tests/test_rivianbridged.py); here card's plain values only."""
+import builtins
+import importlib
+import sys
 import unittest
-from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from opendbc.car import Bus, gen_empty_fingerprint
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian import rivian_bridge
 from opendbc.car.rivian.carstate import CarState
 from opendbc.car.rivian.interface import CarInterface
-from opendbc.car.rivian.rivian_bridge import RivianBridge
+from opendbc.car.rivian.rivian_bridge import BridgeValues, RivianBridge
 from opendbc.car.rivian.values import CAR
+
+
+def bridge_values(**state) -> BridgeValues:
+  """A bridge /state response as rivianbridged hands it to card: stale unless "stale" is exactly False, values raw."""
+  values = BridgeValues(stale=state.get("stale", True) is not False)
+  for key in ("set_speed_ms", "follow_level", "follow_personality"):
+    if key in state:
+      setattr(values, key, state[key])
+  return values
+
+
+def poll(bridge: RivianBridge, **state) -> None:
+  """One rivianBridgeSP message, keeping the Params values card already has."""
+  data = {"stale": False, "set_speed_ms": 25., "follow_personality": 1, **state}
+  values = bridge_values(**data)
+  for key in ("sign_offset", "button_source", "scroll_invert", "personality_param"):
+    setattr(values, key, getattr(bridge.values, key))
+  bridge.apply(values)
 
 
 class TestRivianBridge(unittest.TestCase):
   def setUp(self):
-    self.params = Mock(spec=["put"])
-    self.bridge = RivianBridge(params=self.params, start=False)
+    self.bridge = RivianBridge()
     fingerprint = gen_empty_fingerprint()
     fingerprint[0][0x321] = 8  # Gen1
     fingerprint[1].update({0x1310: 8, 0x131a: 8})  # angle + longitudinal kit
@@ -33,10 +49,7 @@ class TestRivianBridge(unittest.TestCase):
     self.parsers[Bus.adas].vl["Cluster"]["Cluster_VehicleSpeed"] = 72
 
   def poll(self, **state):
-    data = {"stale": False, "set_speed_ms": 25., "follow_personality": 1, **state}
-    with patch.object(rivian_bridge.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(data).encode())) as get:
-      self.bridge._poll_once()
-    get.assert_called_once_with(f"{self.bridge.url}/state", timeout=1)
+    poll(self.bridge, **state)
 
   def engage(self, enabled=True):
     self.parsers[Bus.cam].vl["ACM_Status"]["ACM_FeatureStatus"] = int(enabled)
@@ -173,67 +186,6 @@ class TestRivianBridge(unittest.TestCase):
         self.assertAlmostEqual(ret.cruiseState.speedCluster, 30., places=5)
         self.parsers[Bus.pt].vl["VDM_AdasSts"]["VDM_UserAdasRequest"] = 0
 
-  def test_follow_sync_without_gas(self):
-    # Exercise the real CarState.update path with both cruise states and every
-    # gap. This fails if the freshness/follow block is nested under gasPressed.
-    for enabled in (False, True):
-      self.engage(enabled)
-      for personality in (0, 1, 2):
-        with self.subTest(enabled=enabled, personality=personality):
-          self.poll(follow_personality=personality)
-          self.params.reset_mock()
-          ret, _ = self.cs.update(self.parsers)
-          self.assertFalse(ret.gasPressed)
-          self.assertEqual(self.bridge._requested_personality, personality)
-          self.params.put.assert_not_called()  # no I/O in the control loop
-          worker = threading.Thread(target=self.bridge._sync_personality)
-          worker.start()
-          worker.join(timeout=2)
-          self.assertFalse(worker.is_alive())
-          self.params.put.assert_called_once_with("LongitudinalPersonality", personality)
-          self.assertIs(type(self.params.put.call_args.args[1]), int)
-
-  def test_personality_dedup_retry_and_validation(self):
-    self.poll()
-    self.cs.update(self.parsers)
-    self.params.put.side_effect = OSError("temporary write failure")
-    self.bridge._sync_personality()
-    self.params.put.side_effect = None
-    self.bridge._sync_personality()
-    self.bridge._sync_personality()
-    self.assertEqual(self.params.put.call_count, 2)
-    for invalid in (-1, 3, "1", None, True, 1.0):
-      self.poll(follow_personality=invalid)
-      self.cs.update(self.parsers)
-      self.bridge._sync_personality()
-    self.assertEqual(self.params.put.call_count, 2)
-
-  def test_stale_and_failed_http_do_not_update(self):
-    self.engage()
-    self.poll()
-    self.cs.update(self.parsers)
-    self.bridge._sync_personality()
-    for stale in (True, "false", None):
-      self.poll(stale=stale, set_speed_ms=30., follow_personality=2)
-      ret, _ = self.cs.update(self.parsers)
-      self.bridge._sync_personality()
-      self.assertEqual(ret.cruiseState.speed, 25.)
-    self.params.put.assert_called_once_with("LongitudinalPersonality", 1)
-    self.poll()
-    with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=TimeoutError):
-      self.bridge._poll_once()
-    self.assertTrue(self.bridge.stale)
-    self.poll()
-    self.bridge._received_at = time.monotonic() - rivian_bridge.STALE_AFTER - 1
-    self.assertTrue(self.bridge.stale)
-
-  def test_invalid_http_body(self):
-    for payload in (b"[]", b"null", b"not json"):
-      self.poll()
-      with patch.object(rivian_bridge.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-        self.bridge._poll_once()
-      self.assertTrue(self.bridge.stale)
-
   def test_bridge_speed_gas_override_and_reengage(self):
     self.engage()
     self.poll()
@@ -282,6 +234,46 @@ class TestRivianBridge(unittest.TestCase):
       ret, _ = self.cs.update(self.parsers)
       self.assertEqual(ret.cruiseState.speed, 50.)
 
+  def test_stale_values_do_not_update(self):
+    self.engage()
+    self.poll()
+    ret, _ = self.cs.update(self.parsers)
+    self.assertEqual(ret.cruiseState.speed, 25.)
+    for stale in (True, "false", None):
+      self.poll(stale=stale, set_speed_ms=30., follow_personality=2)
+      ret, _ = self.cs.update(self.parsers)
+      self.assertEqual(ret.cruiseState.speed, 25.)
+    # card's own message timeout (rivianbridged gone): stale, whatever the last message said
+    self.poll(set_speed_ms=30.)
+    self.bridge.message_stale = True
+    self.assertTrue(self.bridge.stale)
+    ret, _ = self.cs.update(self.parsers)
+    self.assertEqual(ret.cruiseState.speed, 25.)
+    self.bridge.message_stale = False
+    ret, _ = self.cs.update(self.parsers)
+    self.assertEqual(ret.cruiseState.speed, 30.)
+
+  def test_defaults_before_first_message(self):
+    bridge = RivianBridge()
+    self.assertTrue(bridge.stale)
+    self.assertEqual((bridge.set_speed_ms, bridge.follow_level, bridge.follow_personality, bridge.bridge_personality),
+                     (0, -1, -1, -1))
+    self.assertEqual((bridge.sign_offset, bridge.button_source, bridge.scroll_invert, bridge.personality_param),
+                     (1, rivian_bridge.ButtonSource.AUTO, False, None))
+
+  def test_value_validation(self):
+    for level in (0, 5, -1, "2", 2.0, True, None):
+      self.poll(follow_level=level)
+      self.assertEqual(self.bridge.follow_level, -1)
+    for personality in (-1, 3, "1", None, True, 1.0):
+      self.poll(follow_personality=personality)
+      self.assertEqual(self.bridge.follow_personality, -1)
+    for level, personality in ((1, 0), (2, 1), (3, 2), (4, 2)):
+      self.poll(follow_level=level, follow_personality=0)
+      self.assertEqual(self.bridge.bridge_personality, personality)
+    self.poll(follow_personality=2)
+    self.assertEqual(self.bridge.bridge_personality, 2)
+
   def test_gap_event_has_only_one_owner(self):
     self.poll(follow_personality=2)
     buttons = self.parsers[Bus.alt].vl["WheelButtons_Fwd"]
@@ -293,229 +285,66 @@ class TestRivianBridge(unittest.TestCase):
     ret, _ = self.cs.update(self.parsers)
     self.assertEqual(len(ret.buttonEvents), 1)
     self.assertEqual(ret.buttonEvents[0].type, "gapAdjustCruise")
-    self.bridge._sync_personality()
-    self.poll(follow_personality=2)
-    self.cs.update(self.parsers)
-    self.bridge._sync_personality()
-    self.params.put.assert_called_once_with("LongitudinalPersonality", 2)
-
-  def test_invalid_personality_recovery_reclaims_gap(self):
-    self.poll(follow_personality=2)
-    self.cs.update(self.parsers)
-    self.bridge._sync_personality()
-    # While the bridge gap is unavailable, a native CAN gap event can change
-    # the param. Recovery must restore the absolute bridge value even if the
-    # bridge returns the same value it reported before the outage.
+    # no valid personality: the native gap cycling is back
     self.poll(follow_personality=None)
-    self.parsers[Bus.alt].vl["WheelButtons_Fwd"]["RightButton_Scroll"] = 1
+    buttons["RightButton_Scroll"] = 3
     ret, _ = self.cs.update(self.parsers)
     self.assertEqual(len(ret.buttonEvents), 1)
-    self.bridge._sync_personality()
-    self.params.reset_mock()
-    self.poll(follow_personality=2)
-    self.cs.update(self.parsers)
-    self.bridge._sync_personality()
-    self.params.put.assert_called_once_with("LongitudinalPersonality", 2)
 
-  # yeet-angle-brake-levels: the truck's follow_level 1-4 goes to RivianFollowLevel for the planner, and the nearest
-  # personality to LongitudinalPersonality for the UI
-  def sync_level(self):
-    worker = threading.Thread(target=self.bridge._sync_follow_level)
-    worker.start()
-    worker.join(timeout=2)
-    self.assertFalse(worker.is_alive())
-
-  def level_writes(self):
-    return [c.args[1] for c in self.params.put.call_args_list if c.args[0] == "RivianFollowLevel"]
-
-  def test_follow_level_sync(self):
-    for enabled in (False, True):
-      self.engage(enabled)
-      for level, personality in ((1, 0), (2, 1), (3, 2), (4, 2)):
-        with self.subTest(enabled=enabled, level=level):
-          # the bridge's follow_personality is 2 for levels 3 and 4: the level decides
-          self.bridge._last_written_personality = None
-          self.poll(follow_level=level, follow_personality=min(level - 1, 2))
-          self.params.reset_mock()
-          ret, _ = self.cs.update(self.parsers)
-          self.params.put.assert_not_called()  # no I/O in the control loop
-          self.assertEqual(self.bridge.follow_level, level)
-          self.assertEqual(self.bridge._requested_personality, personality)
-          self.sync_level()
-          self.assertEqual(self.level_writes(), [level])
-          self.assertIs(type(self.level_writes()[0]), int)
-          self.bridge._sync_follow_level()  # written on change only
-          self.assertEqual(self.level_writes(), [level])
-          worker = threading.Thread(target=self.bridge._sync_personality)
-          worker.start()
-          worker.join(timeout=2)
-          self.params.put.assert_any_call("LongitudinalPersonality", personality)
-          # the bridge owns the gap, as with follow_personality
-          self.assertNotIn("gapAdjustCruise", [b.type for b in ret.buttonEvents])
-
-  def test_follow_level_fallback(self):
-    # missing, 0, 5 and invalid types: no follow level (0), LongitudinalPersonality from follow_personality as before
-    for state in ({}, {"follow_level": 0}, {"follow_level": 5}, {"follow_level": -1}, {"follow_level": "2"},
-                  {"follow_level": 2.0}, {"follow_level": True}, {"follow_level": None}):
-      with self.subTest(state=state):
-        self.poll(follow_level=3)
-        self.bridge._sync_follow_level()
-        self.params.reset_mock()
-        self.poll(follow_personality=1, **state)
-        self.cs.update(self.parsers)
-        self.assertEqual(self.bridge.follow_level, -1)
-        self.assertEqual(self.bridge._requested_personality, 1)
-        self.sync_level()
-        self.assertEqual(self.level_writes(), [0])
-    # stale (flag, timeout, failed HTTP): back to 0, the planner uses the last LongitudinalPersonality
-    for stale in ("flag", "timeout", "http"):
-      with self.subTest(stale=stale):
-        self.poll(follow_level=4)
-        self.bridge._sync_follow_level()
-        self.params.reset_mock()
-        if stale == "flag":
-          self.poll(stale=True, follow_level=4)
-        elif stale == "timeout":
-          self.bridge._received_at = time.monotonic() - rivian_bridge.STALE_AFTER - 1
-        else:
-          with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=TimeoutError):
-            self.bridge._poll_once()
-        self.assertTrue(self.bridge.stale)
-        self.sync_level()
-        self.assertEqual(self.level_writes(), [0])
-        self.bridge._sync_follow_level()
-        self.assertEqual(self.level_writes(), [0])
-    # and back
-    self.poll(follow_level=2)
-    self.params.reset_mock()
-    self.sync_level()
-    self.assertEqual(self.level_writes(), [2])
-
-  def test_follow_level_write_retry(self):
-    self.poll(follow_level=2)
-    self.params.put.side_effect = OSError("temporary write failure")
-    self.bridge._sync_follow_level()
-    self.params.put.side_effect = None
-    self.bridge._sync_follow_level()
-    self.bridge._sync_follow_level()
-    self.assertEqual(self.level_writes(), [2, 2])
-
-  def test_follow_level_written_from_poll_thread(self):
-    order = []
-    with patch.object(rivian_bridge, "_drop_rt_scheduling_for_this_thread", side_effect=lambda: order.append("scheduler")), \
-         patch.object(self.bridge, "_poll_once", side_effect=lambda: order.append("http")), \
-         patch.object(self.bridge, "_sync_personality", side_effect=lambda: order.append("personality")), \
-         patch.object(self.bridge, "_sync_follow_level", side_effect=lambda: order.append("level")), \
-         patch.object(rivian_bridge.time, "sleep", side_effect=InterruptedError):
-      with self.assertRaises(InterruptedError):
-        self.bridge._poll_loop()
-    self.assertEqual(order, ["scheduler", "http", "personality", "level"])
-    # the control loop never writes it
+  def test_comma_level_published_for_rivianbridged(self):
+    # Bridge source: nothing for rivianbridged to write from the wheel
+    self.bridge.button_source = rivian_bridge.ButtonSource.BRIDGE
     self.poll(follow_level=3)
-    with patch.object(self.bridge, "_sync_follow_level") as sync:
-      for _ in range(5):
-        self.cs.update(self.parsers)
-    sync.assert_not_called()
-    self.assertEqual(self.level_writes(), [])
+    _, ret_sp = self.cs.update(self.parsers)
+    self.assertEqual((ret_sp.rivianCommaGap, ret_sp.rivianCommaFollowLevel), (False, 0))
+    # Comma (kit wheel buttons forwarded): the wheel's level, starting at the fresh bridge's
+    self.bridge.button_source = rivian_bridge.ButtonSource.AUTO
+    vl_all = self.parsers[Bus.alt].vl_all["WheelButtons_Fwd"]
+    self.parsers[Bus.alt].vl["WheelButtons_Fwd"]["RightButton_Scroll"] = 10
+    vl_all["RightButton_Scroll"] = [10]
+    _, ret_sp = self.cs.update(self.parsers)
+    self.assertEqual((ret_sp.rivianCommaGap, ret_sp.rivianCommaFollowLevel), (True, 3))
+    self.parsers[Bus.alt].vl["WheelButtons_Fwd"]["RightButton_Scroll"] = 11
+    vl_all["RightButton_Scroll"] = [11]
+    _, ret_sp = self.cs.update(self.parsers)
+    self.assertEqual((ret_sp.rivianCommaGap, ret_sp.rivianCommaFollowLevel), (True, 4))
 
-  def test_stock_long_does_not_start_bridge(self):
+  def test_no_io_on_the_card_path(self):
+    # The Rivian CarState path (rivian_bridge, carstate) must not import or call Params, urllib, sockets or files, and
+    # must not start threads or take locks: a fresh import and 200 updates with every guard tripping on use.
+    forbidden = ("urllib", "socket", "http", "threading", "openpilot.common.params", "openpilot")
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+      if any(name == f or name.startswith(f + ".") for f in forbidden):
+        raise AssertionError(f"card path imported {name}")
+      return real_import(name, *args, **kwargs)
+
+    saved = {k: sys.modules.pop(k) for k in ("opendbc.car.rivian.rivian_bridge",)}
+    try:
+      with patch.object(builtins, "__import__", guarded_import):
+        module = importlib.import_module("opendbc.car.rivian.rivian_bridge")
+      for name in ("urllib", "threading", "json", "os", "Path", "Params"):
+        self.assertFalse(hasattr(module, name), name)
+    finally:
+      sys.modules.update(saved)
+
+    def fail(*args, **kwargs):
+      raise AssertionError("I/O on the card path")
+    with patch("builtins.open", fail), patch("socket.socket", fail), patch("threading.Thread.start", fail), \
+         patch("urllib.request.urlopen", fail), patch.object(builtins, "__import__", guarded_import):
+      self.engage()
+      self.poll(follow_level=2)
+      for i in range(200):
+        if i == 100:
+          self.poll(stale=True)
+        self.cs.update(self.parsers)
+
+  def test_stock_long_has_no_bridge(self):
     self.cp.openpilotLongitudinalControl = False
-    with patch("opendbc.car.rivian.carstate.RivianBridge") as bridge:
-      cs = CarState(self.cp, self.cp_sp)
-    bridge.assert_not_called()
+    cs = CarState(self.cp, self.cp_sp)
     self.assertIsNone(cs.bridge)
 
-  def test_config_precedence(self):
-    self.assertEqual(rivian_bridge.REPO_CONF.parent, Path(__file__).resolve().parents[5])
-    with tempfile.TemporaryDirectory() as directory:
-      repo, data = Path(directory) / "repo.conf", Path(directory) / "data.conf"
-      with patch.object(rivian_bridge, "REPO_CONF", repo), patch.object(rivian_bridge, "DATA_CONF", data):
-        self.assertEqual(rivian_bridge._read_bridge_urls(), list(rivian_bridge.DEFAULT_URLS))
-        repo.write_text("http://repo:8082/\n")
-        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://repo:8082"])
-        # the device override wins over the shipped repo conf
-        data.write_text("http://data:8082\n")
-        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://data:8082"])
-        data.write_text("\n")
-        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://repo:8082"])
 
-  def test_config_multi_line(self):
-    self.assertEqual(rivian_bridge._parse_bridge_urls(" http://a:1/ \n\n# comment\nhttp://b:2\nhttp://a:1\n"),
-                     ["http://a:1", "http://b:2"])
-    with tempfile.TemporaryDirectory() as directory:
-      data = Path(directory) / "data.conf"
-      data.write_text("http://data-nebula:8082\nhttp://data-lan:8082\n")
-      with patch.object(rivian_bridge, "REPO_CONF", Path(directory) / "missing.conf"), patch.object(rivian_bridge, "DATA_CONF", data):
-        self.assertEqual(RivianBridge(start=False).urls, ["http://data-nebula:8082", "http://data-lan:8082"])
-
-  def test_shipped_config_nebula_then_lan(self):
-    self.assertEqual(rivian_bridge.DEFAULT_URLS, ("http://192.168.4.34:8082", "http://172.28.1.64:8082"))
-    self.assertEqual(rivian_bridge._parse_bridge_urls(rivian_bridge.REPO_CONF.read_text()), list(rivian_bridge.DEFAULT_URLS))
-
-  def poll_urls(self, bridge, up):
-    """One poll; hosts in `up` answer, the rest time out. Returns the URLs requested."""
-    calls = []
-    def urlopen(url, timeout):
-      calls.append(url)
-      if url.removesuffix("/state") not in up:
-        raise TimeoutError
-      return io.BytesIO(json.dumps({"stale": False, "set_speed_ms": 25.}).encode())
-    with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=urlopen):
-      bridge._poll_once()
-    return calls
-
-  def test_failover_to_lan_and_back(self):
-    nebula, lan = rivian_bridge.DEFAULT_URLS
-    bridge = RivianBridge("\n".join(rivian_bridge.DEFAULT_URLS), params=self.params, start=False)
-    with self.assertLogs(rivian_bridge.carlog, "WARNING") as logs:
-      self.assertEqual(self.poll_urls(bridge, {nebula, lan}), [f"{nebula}/state"])
-      self.assertFalse(bridge.stale)
-      # Nebula goes down: exactly one 1 s request per poll, LAN on the following poll
-      self.assertEqual(self.poll_urls(bridge, {lan}), [f"{nebula}/state"])
-      self.assertTrue(bridge.stale)
-      self.assertEqual(self.poll_urls(bridge, {lan}), [f"{lan}/state"])
-      self.assertFalse(bridge.stale)
-      # sticks to the LAN while it answers, even when Nebula is back
-      for _ in range(5):
-        self.assertEqual(self.poll_urls(bridge, {nebula, lan}), [f"{lan}/state"])
-      # LAN goes down: back to Nebula on the following poll
-      self.assertEqual(self.poll_urls(bridge, {nebula}), [f"{lan}/state"])
-      self.assertEqual(self.poll_urls(bridge, {nebula}), [f"{nebula}/state"])
-      self.assertFalse(bridge.stale)
-      # both down: alternate, one request per poll, stays stale
-      for expected in (nebula, lan, nebula):
-        self.assertEqual(self.poll_urls(bridge, set()), [f"{expected}/state"])
-        self.assertTrue(bridge.stale)
-      self.assertEqual(self.poll_urls(bridge, {nebula, lan}), [f"{lan}/state"])
-    # one log line per switch, none for repeated polls or outages
-    self.assertEqual(len(logs.records), 4)
-    self.assertEqual([r.args[0] for r in logs.records], [nebula, lan, nebula, lan])
-
-  def test_single_url_config(self):
-    bridge = RivianBridge("http://only:8082/", params=self.params, start=False)
-    self.assertEqual(bridge.urls, ["http://only:8082"])
-    for up in (set(), set(), {"http://only:8082"}):
-      self.assertEqual(self.poll_urls(bridge, up), ["http://only:8082/state"])
-      self.assertEqual(bridge.stale, not up)
-
-  def test_poll_thread_drops_realtime_before_io(self):
-    order = []
-    with patch.object(rivian_bridge, "_drop_rt_scheduling_for_this_thread", side_effect=lambda: order.append("scheduler")), \
-         patch.object(self.bridge, "_poll_once", side_effect=lambda: order.append("http")), \
-         patch.object(self.bridge, "_sync_personality", side_effect=lambda: order.append("params")), \
-         patch.object(rivian_bridge.time, "sleep", side_effect=InterruptedError):
-      with self.assertRaises(InterruptedError):
-        self.bridge._poll_loop()
-    self.assertEqual(order, ["scheduler", "http", "params"])
-
-  def test_scheduling_syscalls_only_target_worker(self):
-    with patch.object(rivian_bridge.os, "sched_setscheduler") as scheduler, \
-         patch.object(rivian_bridge.os, "sched_setaffinity") as affinity, \
-         patch.object(rivian_bridge.os, "cpu_count", return_value=8):
-      rivian_bridge._drop_rt_scheduling_for_this_thread()
-      scheduler.assert_called_once_with(0, rivian_bridge.os.SCHED_OTHER, rivian_bridge.os.sched_param(0))
-      affinity.assert_called_once_with(0, {0, 1, 2, 3})
-      scheduler.side_effect = PermissionError
-      affinity.reset_mock()
-      rivian_bridge._drop_rt_scheduling_for_this_thread()
-      affinity.assert_called_once_with(0, {0, 1, 2, 3})
+if __name__ == "__main__":
+  unittest.main()

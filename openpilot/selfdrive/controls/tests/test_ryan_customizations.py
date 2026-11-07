@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
-import threading
+import urllib.error
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -43,7 +43,9 @@ from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.test.longitudinal_maneuvers.plant import Plant
 from openpilot.selfdrive.test.longitudinal_maneuvers import test_longitudinal
 from openpilot.sunnypilot.mads import helpers as mads_helpers
-from openpilot.sunnypilot.selfdrive.car import cruise_ext
+from openpilot.sunnypilot.selfdrive.car import cruise_ext, rivianbridged
+from openpilot.sunnypilot.selfdrive.car.rivian_bridge_reader import bridge_values
+from openpilot.system.manager.process_config import managed_processes
 
 ROOT = Path(BASEDIR)
 Personality = log.LongitudinalPersonality
@@ -254,9 +256,13 @@ class TestRivianBridge(OpenpilotTestCase):
 
   def setUp(self):
     super().setUp()
-    self.params = Mock(spec=["put", "get"])
+    self.params = Mock(spec=["put", "get", "get_bool"])
     self.params.get.return_value = 1
-    self.bridge = RivianBridge(params=self.params, start=False)
+    self.params.get_bool.return_value = False
+    self.bridge = RivianBridge()
+    # yeet-angle-bridged: the HTTP side and the Params live in rivianbridged, card hands its values to the bridge
+    self.state = rivianbridged.BridgeState()
+    self.bridged = rivianbridged.RivianBridged(self.state, self.params)
     self.CP, self.CP_SP = rivian_params(self.angle_kit)
     with patch("opendbc.car.rivian.carstate.RivianBridge", return_value=self.bridge):
       self.cs = CarState(self.CP, self.CP_SP)
@@ -267,10 +273,13 @@ class TestRivianBridge(OpenpilotTestCase):
     self.set_speeds(24., 25.)
 
   def poll(self, **state):
+    """One bridge state through rivianbridged (Params read, written) and its rivianBridgeSP message into card's bridge."""
     data = {"stale": False, "set_speed_ms": 25., "follow_personality": 1, **state}
-    with patch.object(rivian_bridge.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(data).encode())) as get:
-      self.bridge._poll_once()
-    return get
+    self.state.set(data, rivianbridged.DEFAULT_URLS[0], False)
+    self.bridged.read_params()
+    self.bridged.update_bridge()
+    self.bridged.sync_params()
+    self.bridge.apply(bridge_values(self.bridged.message().rivianBridgeSP))
 
   def engage(self, enabled=True):
     self.parsers[Bus.cam].vl["ACM_Status"]["ACM_FeatureStatus"] = int(enabled)
@@ -287,48 +296,62 @@ class TestRivianBridge(OpenpilotTestCase):
     self.parsers[Bus.adas].vl["ACM_tsrCmd"]["ACM_tsrSpdDisClsMain"] = tsr
     return self.cs.update(self.parsers)[0]
 
-  # row 18
+  # row 18: yeet-angle-bridged, rivianbridged polls GET /state at 0.1 s with a 1 s timeout when the bridge has no
+  # /stream (SSE, the primary source); stale after 2 s polled, 1 s streamed
   def test_poll_interval_and_timeout(self):
-    self.assertEqual(rivian_bridge.POLL_INTERVAL, 0.3)
-    self.poll().assert_called_once_with(f"{self.bridge.url}/state", timeout=1)
+    self.assertEqual(rivianbridged.POLL_INTERVAL, 0.1)
+    self.assertEqual(rivianbridged.HTTP_TIMEOUT, 1.0)
+    self.assertEqual(rivian_bridge.STALE_AFTER, 2.0)
+    self.assertEqual(rivianbridged.STREAM_STALE_AFTER, 1.0)
+    calls = []
+    def urlopen(url, timeout):
+      calls.append((url, timeout))
+      if url.endswith("/stream"):
+        raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+      return io.BytesIO(json.dumps({"stale": False}).encode())
+    conn = rivianbridged.BridgeConnection(self.state, ["http://a:1"], urlopen=urlopen, sleep=lambda dt: None)
+    conn.step()
+    conn.step()
+    self.assertEqual(calls, [("http://a:1/stream", 1.0), ("http://a:1/state", 1.0)])
 
   # row 19: Nebula first, truck LAN fallback, /data override wins, one URL per line
   def test_url_precedence(self):
     nebula, lan = "http://192.168.4.34:8082", "http://172.28.1.64:8082"
-    self.assertEqual(rivian_bridge.DEFAULT_URLS, (nebula, lan))
-    self.assertEqual(rivian_bridge.DATA_CONF, Path("/data/rivian-bridge.conf"))
-    self.assertEqual(rivian_bridge.REPO_CONF, ROOT / "rivian-bridge.conf")
-    self.assertEqual(rivian_bridge.REPO_CONF.read_text().split(), [nebula, lan])
+    self.assertEqual(rivianbridged.DEFAULT_URLS, (nebula, lan))
+    self.assertEqual(rivianbridged.DATA_CONF, Path("/data/rivian-bridge.conf"))
+    self.assertEqual(rivianbridged.REPO_CONF, ROOT / "rivian-bridge.conf")
+    self.assertEqual(rivianbridged.REPO_CONF.read_text().split(), [nebula, lan])
     with tempfile.TemporaryDirectory() as d:
       repo, data = Path(d) / "repo.conf", Path(d) / "data.conf"
-      with patch.object(rivian_bridge, "REPO_CONF", repo), patch.object(rivian_bridge, "DATA_CONF", data):
-        self.assertEqual(rivian_bridge._read_bridge_urls(), [nebula, lan])
+      with patch.object(rivianbridged, "REPO_CONF", repo), patch.object(rivianbridged, "DATA_CONF", data):
+        self.assertEqual(rivianbridged.read_bridge_urls(), [nebula, lan])
         repo.write_text("http://repo:2\nhttp://repo:3\n")
-        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://repo:2", "http://repo:3"])
+        self.assertEqual(rivianbridged.read_bridge_urls(), ["http://repo:2", "http://repo:3"])
         data.write_text("http://data:1\n")
-        self.assertEqual(rivian_bridge._read_bridge_urls(), ["http://data:1"])
+        self.assertEqual(rivianbridged.read_bridge_urls(), ["http://data:1"])
 
   # row 19: failover one URL per poll, sticks to the last URL that answered
   def test_url_failover(self):
-    nebula, lan = rivian_bridge.DEFAULT_URLS
-    bridge = RivianBridge(f"{nebula}\n{lan}", params=self.params, start=False)
-    def poll(up):
+    nebula, lan = rivianbridged.DEFAULT_URLS
+    def poll(conn, up):
       calls = []
       def urlopen(url, timeout):
         calls.append(url)
         if url.removesuffix("/state") not in up:
           raise TimeoutError
         return io.BytesIO(json.dumps({"stale": False}).encode())
-      with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=urlopen):
-        bridge._poll_once()
+      conn._urlopen = urlopen
+      conn.poll_once()
       return calls
-    self.assertEqual(poll({nebula, lan}), [f"{nebula}/state"])
-    self.assertEqual(poll({lan}), [f"{nebula}/state"])
-    self.assertEqual(poll({lan}), [f"{lan}/state"])
-    self.assertEqual(poll({nebula, lan}), [f"{lan}/state"])
-    self.assertEqual(poll({nebula}), [f"{lan}/state"])
-    self.assertEqual(poll({nebula}), [f"{nebula}/state"])
-    self.assertFalse(bridge.stale)
+    conn = rivianbridged.BridgeConnection(self.state, [nebula, lan], sleep=lambda dt: None)
+    self.assertEqual(poll(conn, {nebula, lan}), [f"{nebula}/state"])
+    self.assertEqual(poll(conn, {lan}), [f"{nebula}/state"])
+    self.assertEqual(poll(conn, {lan}), [f"{lan}/state"])
+    self.assertEqual(poll(conn, {nebula, lan}), [f"{lan}/state"])
+    self.assertEqual(poll(conn, {nebula}), [f"{lan}/state"])
+    self.assertEqual(poll(conn, {nebula}), [f"{nebula}/state"])
+    self.bridged.update_bridge()
+    self.assertFalse(self.bridged.stale)
 
   # row 20: bridge set speed in dash m/s, planner gets the true-speed frame
   def test_set_speed_and_dash_conversion(self):
@@ -359,46 +382,33 @@ class TestRivianBridge(OpenpilotTestCase):
     # and it ends the override: the bridge target owns the set speed again, so a new sign is ignored
     self.assertAlmostEqual(self.update(tsr=60).cruiseState.speedCluster, 25. + CV.KPH_TO_MS, places=5)
 
-  # rows 10, 21, 22: bridge follow levels 1-4 arrive as personality 0/1/2/2, synced
-  # every frame regardless of gas, written only from the worker, deduplicated
+  # rows 10, 21, 22: bridge follow levels 1-4 arrive as personality 0/1/2/2, synced regardless of gas and
+  # deduplicated, written only by rivianbridged (never from card's update)
   def test_follow_sync(self):
     for enabled in (False, True):
       self.engage(enabled)
       for level, personality in ((1, 0), (2, 1), (3, 2), (4, 2)):
         with self.subTest(enabled=enabled, level=level):
-          self.bridge._last_written_personality = None
+          self.bridged._last_written_personality = None
+          self.params.put.reset_mock()
           self.poll(follow_level=level, follow_personality=personality)
+          self.params.put.assert_any_call("LongitudinalPersonality", personality)
           self.params.put.reset_mock()
           ret = self.update()
           self.assertFalse(ret.gasPressed)
           self.params.put.assert_not_called()
-          worker = threading.Thread(target=self.bridge._sync_personality)
-          worker.start()
-          worker.join(timeout=2)
-          self.params.put.assert_called_once_with("LongitudinalPersonality", personality)
-          self.bridge._sync_personality()
-          self.params.put.assert_called_once()
+          self.poll(follow_level=level, follow_personality=personality)
+          self.params.put.assert_not_called()
     for invalid in (-1, 3):
       self.poll(follow_personality=invalid)
       self.assertEqual(self.bridge.follow_personality, -1)
 
-  # row 23
-  def test_poll_thread_off_rt_cores(self):
-    self.assertEqual(rivian_bridge.BACKGROUND_CORES, {0, 1, 2, 3})
-    self.assertEqual(rivian_bridge.RT_CORES, {4, 5, 7})
-    with patch.object(rivian_bridge.os, "sched_setscheduler") as scheduler, \
-         patch.object(rivian_bridge.os, "sched_setaffinity") as affinity, \
-         patch.object(rivian_bridge.os, "cpu_count", return_value=8):
-      rivian_bridge._drop_rt_scheduling_for_this_thread()
-    scheduler.assert_called_once_with(0, os.SCHED_OTHER, os.sched_param(0))
-    affinity.assert_called_once_with(0, {0, 1, 2, 3})
-    order = []
-    with patch.object(rivian_bridge, "_drop_rt_scheduling_for_this_thread", side_effect=lambda: order.append("sched")), \
-         patch.object(self.bridge, "_poll_once", side_effect=lambda: order.append("http")), \
-         patch.object(rivian_bridge.time, "sleep", side_effect=InterruptedError):
-      with self.assertRaises(InterruptedError):
-        self.bridge._poll_loop()
-    self.assertEqual(order, ["sched", "http"])
+  # row 23: yeet-angle-bridged, the bridge is its own process (normal priority, background cores), not a card thread
+  def test_bridge_off_card(self):
+    self.assertEqual(rivianbridged.BACKGROUND_CORES, [0, 1, 2, 3])
+    for name in ("threading", "urllib", "os"):
+      self.assertFalse(hasattr(rivian_bridge, name), name)
+    self.assertIn("rivianbridged", managed_processes)
 
   # rows 24, 25
   def test_set_speed_bounds(self):
@@ -419,9 +429,8 @@ class TestRivianBridge(OpenpilotTestCase):
     for offset in (0, 1, 2, 3):
       with self.subTest(offset=offset):
         self.params.get.return_value = offset
-        self.bridge._read_sign_offset()
-        self.assertEqual(self.bridge.sign_offset, offset)
         self.poll(stale=True)
+        self.assertEqual(self.bridge.sign_offset, offset)
         self.engage(False)
         self.update()
         self.engage()
@@ -429,7 +438,7 @@ class TestRivianBridge(OpenpilotTestCase):
         ret = self.update(tsr=60)
         self.assertAlmostEqual(ret.cruiseState.speedCluster, sign * (1 + 0.05 * offset) if offset else 25., places=5)
     self.params.get.return_value = 1
-    self.bridge._read_sign_offset()
+    self.poll(stale=True)
     # invalid signs, signs more than 9 m/s away, and a fresh bridge target are ignored
     for tsr in (0, 254, 255, 85):
       with self.subTest(tsr=tsr):

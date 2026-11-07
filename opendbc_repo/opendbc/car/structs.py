@@ -166,3 +166,6 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  # yeet-angle-bridged: Rivian wheel scroll follow level for rivianbridged to persist
+  rivianCommaGap: bool = auto_field()
+  rivianCommaFollowLevel: int = auto_field()

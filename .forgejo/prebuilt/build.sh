@@ -236,7 +236,8 @@ else
     openpilot/selfdrive/controls/tests/test_ryan_customizations.py \
     openpilot/selfdrive/controls/tests/test_rivian_angle_kit.py \
     openpilot/selfdrive/test/longitudinal_maneuvers/test_longitudinal.py \
-    openpilot/sunnypilot/selfdrive/car/tests/test_custom_cruise.py"
+    openpilot/sunnypilot/selfdrive/car/tests/test_custom_cruise.py \
+    openpilot/sunnypilot/selfdrive/car/tests/test_rivianbridged.py"
 fi
 if [ -f openpilot/selfdrive/test/longitudinal_maneuvers/tune_report.py ]; then
   # yeet-angle-tune: log the aggressive closing / pull-away scenario metrics

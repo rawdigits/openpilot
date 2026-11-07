@@ -452,6 +452,10 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
+  # yeet-angle-bridged: Rivian wheel scroll follow level, written to RivianFollowLevel / LongitudinalPersonality by
+  # rivianbridged while the comma owns the gap (card does no Params writes)
+  rivianCommaGap @1 :Bool;
+  rivianCommaFollowLevel @2 :UInt8;  # 1-4, 0 = not set yet
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
@@ -475,7 +479,19 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   }
 }
 
-struct CustomReserved10 @0xcb9fd56c7057593a {
+# yeet-angle-bridged: the Rivian TCM bridge state and the bridge's Params, published by rivianbridged for card
+struct RivianBridgeSP @0xcb9fd56c7057593a {
+  stale @0 :Bool;  # no fresh bridge state: the bridge says stale, no event for 1 s (stream) / response for 2 s (poll)
+  setSpeedMs @1 :Float32;  # TCM ACM_AccHmi_SetSpeed in dash m/s, 0 = no target
+  followLevel @2 :Int8;  # truck follow level 1-4, -1 = none
+  followPersonality @3 :Int8;  # 0-2, -1 = none
+  signOffset @4 :UInt8;  # TrafficSignOffset: 0=off, 1/2/3 = sign speed +5/10/15 %
+  buttonSource @5 :UInt8;  # RivianButtonSource: 0=Auto, 1=Comma, 2=Bridge
+  scrollInvert @6 :Bool;  # RivianScrollInvert
+  personalityParam @7 :Int8;  # LongitudinalPersonality, -1 = not read yet
+  url @8 :Text;  # the bridge URL in use
+  streaming @9 :Bool;  # state from GET /stream (SSE), else from polling GET /state
+  ageMs @10 :Float32;  # since the last state received from the bridge
 }
 
 struct CustomReserved11 @0xc2243c65e0340384 {
