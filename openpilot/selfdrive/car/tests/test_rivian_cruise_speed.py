@@ -45,7 +45,7 @@ class TestRivianCruiseSpeed(OpenpilotTestCase):
     self.assertAlmostEqual(cs.vEgoRaw, true_target, places=5)
     self.assertAlmostEqual(cs.vEgo, true_target, places=5)
 
-    services = ("radarState", "controlsState", "selfdriveState", "carControl", "vehicleParameters",
+    services = ("radarState", "controlsState", "selfdriveState", "selfdriveStateSP", "carControl", "vehicleParameters",
                 "modelV2", "carStateSP", "liveMapDataSP", "gpsLocation")
     sm = {service: getattr(messaging.new_message(service), service) for service in services}
     sm["carState"] = cs.as_reader()

@@ -71,6 +71,9 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
   intelligentCruiseButtonManagement @1 :IntelligentCruiseButtonManagement;
   buttonsPressed @2 :UInt16;
   buttonsReleaseToggle @3 :UInt16;
+  # yeet-angle-brake-levels: Rivian truck follow level 1-4 (RivianFollowLevel, written by the TCM bridge while it is
+  # fresh), 0 = none, the planner uses the personality then. See MPC_TUNING.md.
+  followLevel @4 :UInt8;
 
   enum AudibleAlert {
     none @0;

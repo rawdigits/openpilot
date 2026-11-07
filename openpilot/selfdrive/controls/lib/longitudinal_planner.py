@@ -12,7 +12,8 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import MPC_SOURCES
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import MPC_SOURCES, FOLLOW_LEVELS, HARD_BRAKE_COST_LEVEL, \
+  FollowLevel, follow_interp
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, get_lead_accel_min, get_stop_speed, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -50,14 +51,18 @@ _A_TOTAL_MAX_V = [1.7, 3.2]
 _A_TOTAL_MAX_BP = [20., 40.]
 
 def get_max_accel(v_ego, personality=log.LongitudinalPersonality.standard):
-  if personality == log.LongitudinalPersonality.aggressive:
-    return np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS_AGGRESSIVE)
-  return np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
+  vals = follow_interp(personality, lambda p: A_CRUISE_MAX_VALS_AGGRESSIVE if p == log.LongitudinalPersonality.aggressive else A_CRUISE_MAX_VALS)
+  return np.interp(v_ego, A_CRUISE_MAX_BP, vals)
 
 def get_cruise_jerk(v_ego, personality=log.LongitudinalPersonality.standard):
-  if personality == log.LongitudinalPersonality.aggressive:
-    return np.interp(v_ego, A_CRUISE_MAX_BP, J_CRUISE_VALS_AGGRESSIVE)
-  return np.interp(v_ego, A_CRUISE_MAX_BP, J_CRUISE_VALS)
+  vals = follow_interp(personality, lambda p: J_CRUISE_VALS_AGGRESSIVE if p == log.LongitudinalPersonality.aggressive else J_CRUISE_VALS)
+  return np.interp(v_ego, A_CRUISE_MAX_BP, vals)
+
+def get_personality(sm):
+  """The Rivian truck follow level (selfdriveStateSP.followLevel, from the RivianFollowLevel param the TCM bridge writes
+  while it is fresh) when there is one, else the personality. See MPC_TUNING.md, yeet-angle-brake-levels."""
+  level = sm['selfdriveStateSP'].followLevel
+  return FollowLevel(level) if level in FOLLOW_LEVELS else sm['selfdriveState'].personality
 
 def limit_release(a_target, a_prev, dt):
   """Rate-limits the release of braking below ACCEL_RELEASE_BELOW, onset passes through."""
@@ -103,6 +108,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc_hard = LongitudinalMpc(dt=dt) if self.lead_accel_min < ACCEL_MIN else None
     self.hard_brake = False
     self.hard_brake_exit_t = 0.0
+    self.personality = log.LongitudinalPersonality.standard
+    self.mpc_personality = self.personality  # the personality / follow level the MPCs planned with this cycle
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -115,6 +122,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
+    self.personality = get_personality(sm)
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
@@ -157,11 +165,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
-    self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
     hard_brake_prev = self.hard_brake
-    mpc = self.update_hard_brake(sm, prev_accel_constraint, reset_state)
+    mpc = self.update_mpcs(sm, prev_accel_constraint, reset_state)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.a_solution)
@@ -186,7 +191,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     self.a_cruise = get_cruise_accel(is_e2e, v_cruise, v_ego,
                                      self.a_cruise, steer_angle_without_offset, self.CP, self.dt,
-                                     accel_coast, self.allow_throttle, sm['selfdriveState'].personality)
+                                     accel_coast, self.allow_throttle, self.personality)
     cruise_should_stop = should_stop(v_ego, self.a_cruise, self.stop_speed)
 
     # each source is clipped to its own floor before taking the min: only the hard MPC braking for a present
@@ -216,14 +221,38 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
-  def update_hard_brake(self, sm, prev_accel_constraint, reset_state):
-    """Runs the hard MPC next to the stock one and returns the MPC whose plan is used this cycle."""
+  def update_mpcs(self, sm, prev_accel_constraint, reset_state):
+    """Runs the stock MPC and the hard MPC, returns the MPC whose plan is used this cycle. While the planner is hard
+    braking, a follow level plans with its hard braking cost weights (FollowLevel.hard), both MPCs. On the cycle hard
+    braking starts, both are solved again with them, so the plan used brakes that way from the first cycle."""
+    # only levels with their own hard braking costs (2 and 3), levels 1 and 4 are the personalities' planner exactly
+    follow_level = isinstance(self.personality, FollowLevel) and not reset_state and \
+                   HARD_BRAKE_COST_LEVEL[self.personality.level] != self.personality.level
+    hard = follow_level and self.hard_brake
+    mpcs = [m for m in (self.mpc, self.mpc_hard) if m is not None]
+    # the solve again starts from this cycle's state: the previous plans (a-change cost) and FCW count
+    prev = [(m.a_prev.copy(), m.crash_cnt) for m in mpcs]
+    self.solve_mpcs(sm, prev_accel_constraint, self.personality._replace(hard=hard) if follow_level else self.personality)
+    mpc = self.update_hard_brake(reset_state)
+    if follow_level and self.hard_brake and not hard:
+      for m, (a_prev, crash_cnt) in zip(mpcs, prev, strict=True):
+        m.a_prev, m.crash_cnt = a_prev, crash_cnt
+      self.solve_mpcs(sm, prev_accel_constraint, self.personality._replace(hard=True))
+    return mpc
+
+  def solve_mpcs(self, sm, prev_accel_constraint, personality):
+    # both start from the same planner state with the same personality, the hard MPC with the lead braking floor
+    self.mpc_personality = personality
+    for mpc, lead_accel_min in ((self.mpc, ACCEL_MIN), (self.mpc_hard, self.lead_accel_min)):
+      if mpc is not None:
+        mpc.set_weights(prev_accel_constraint, personality=personality)
+        mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
+        mpc.update(sm['radarState'], personality=personality, lead_accel_min=lead_accel_min)
+
+  def update_hard_brake(self, reset_state):
+    """Decides from the stock MPC's plan whether the hard MPC's plan is used this cycle, returns that MPC."""
     if self.mpc_hard is None:
       return self.mpc
-    personality = sm['selfdriveState'].personality
-    self.mpc_hard.set_weights(prev_accel_constraint, personality=personality)
-    self.mpc_hard.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-    self.mpc_hard.update(sm['radarState'], personality=personality, lead_accel_min=self.lead_accel_min)
 
     a_plan_min = np.min(self.mpc.a_solution[T_IDXS_MPC <= HARD_BRAKE_T])
     cap_limited = self.mpc.source in MPC_SOURCES and (a_plan_min <= ACCEL_MIN + HARD_BRAKE_CAP_MARGIN or self.mpc.lead_crash)

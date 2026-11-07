@@ -315,6 +315,107 @@ class TestRivianBridge(unittest.TestCase):
     self.bridge._sync_personality()
     self.params.put.assert_called_once_with("LongitudinalPersonality", 2)
 
+  # yeet-angle-brake-levels: the truck's follow_level 1-4 goes to RivianFollowLevel for the planner, and the nearest
+  # personality to LongitudinalPersonality for the UI
+  def sync_level(self):
+    worker = threading.Thread(target=self.bridge._sync_follow_level)
+    worker.start()
+    worker.join(timeout=2)
+    self.assertFalse(worker.is_alive())
+
+  def level_writes(self):
+    return [c.args[1] for c in self.params.put.call_args_list if c.args[0] == "RivianFollowLevel"]
+
+  def test_follow_level_sync(self):
+    for enabled in (False, True):
+      self.engage(enabled)
+      for level, personality in ((1, 0), (2, 1), (3, 2), (4, 2)):
+        with self.subTest(enabled=enabled, level=level):
+          # the bridge's follow_personality is 2 for levels 3 and 4: the level decides
+          self.bridge._last_written_personality = None
+          self.poll(follow_level=level, follow_personality=min(level - 1, 2))
+          self.params.reset_mock()
+          ret, _ = self.cs.update(self.parsers)
+          self.params.put.assert_not_called()  # no I/O in the control loop
+          self.assertEqual(self.bridge.follow_level, level)
+          self.assertEqual(self.bridge._requested_personality, personality)
+          self.sync_level()
+          self.assertEqual(self.level_writes(), [level])
+          self.assertIs(type(self.level_writes()[0]), int)
+          self.bridge._sync_follow_level()  # written on change only
+          self.assertEqual(self.level_writes(), [level])
+          worker = threading.Thread(target=self.bridge._sync_personality)
+          worker.start()
+          worker.join(timeout=2)
+          self.params.put.assert_any_call("LongitudinalPersonality", personality)
+          # the bridge owns the gap, as with follow_personality
+          self.assertNotIn("gapAdjustCruise", [b.type for b in ret.buttonEvents])
+
+  def test_follow_level_fallback(self):
+    # missing, 0, 5 and invalid types: no follow level (0), LongitudinalPersonality from follow_personality as before
+    for state in ({}, {"follow_level": 0}, {"follow_level": 5}, {"follow_level": -1}, {"follow_level": "2"},
+                  {"follow_level": 2.0}, {"follow_level": True}, {"follow_level": None}):
+      with self.subTest(state=state):
+        self.poll(follow_level=3)
+        self.bridge._sync_follow_level()
+        self.params.reset_mock()
+        self.poll(follow_personality=1, **state)
+        self.cs.update(self.parsers)
+        self.assertEqual(self.bridge.follow_level, -1)
+        self.assertEqual(self.bridge._requested_personality, 1)
+        self.sync_level()
+        self.assertEqual(self.level_writes(), [0])
+    # stale (flag, timeout, failed HTTP): back to 0, the planner uses the last LongitudinalPersonality
+    for stale in ("flag", "timeout", "http"):
+      with self.subTest(stale=stale):
+        self.poll(follow_level=4)
+        self.bridge._sync_follow_level()
+        self.params.reset_mock()
+        if stale == "flag":
+          self.poll(stale=True, follow_level=4)
+        elif stale == "timeout":
+          self.bridge._received_at = time.monotonic() - rivian_bridge.STALE_AFTER - 1
+        else:
+          with patch.object(rivian_bridge.urllib.request, "urlopen", side_effect=TimeoutError):
+            self.bridge._poll_once()
+        self.assertTrue(self.bridge.stale)
+        self.sync_level()
+        self.assertEqual(self.level_writes(), [0])
+        self.bridge._sync_follow_level()
+        self.assertEqual(self.level_writes(), [0])
+    # and back
+    self.poll(follow_level=2)
+    self.params.reset_mock()
+    self.sync_level()
+    self.assertEqual(self.level_writes(), [2])
+
+  def test_follow_level_write_retry(self):
+    self.poll(follow_level=2)
+    self.params.put.side_effect = OSError("temporary write failure")
+    self.bridge._sync_follow_level()
+    self.params.put.side_effect = None
+    self.bridge._sync_follow_level()
+    self.bridge._sync_follow_level()
+    self.assertEqual(self.level_writes(), [2, 2])
+
+  def test_follow_level_written_from_poll_thread(self):
+    order = []
+    with patch.object(rivian_bridge, "_drop_rt_scheduling_for_this_thread", side_effect=lambda: order.append("scheduler")), \
+         patch.object(self.bridge, "_poll_once", side_effect=lambda: order.append("http")), \
+         patch.object(self.bridge, "_sync_personality", side_effect=lambda: order.append("personality")), \
+         patch.object(self.bridge, "_sync_follow_level", side_effect=lambda: order.append("level")), \
+         patch.object(rivian_bridge.time, "sleep", side_effect=InterruptedError):
+      with self.assertRaises(InterruptedError):
+        self.bridge._poll_loop()
+    self.assertEqual(order, ["scheduler", "http", "personality", "level"])
+    # the control loop never writes it
+    self.poll(follow_level=3)
+    with patch.object(self.bridge, "_sync_follow_level") as sync:
+      for _ in range(5):
+        self.cs.update(self.parsers)
+    sync.assert_not_called()
+    self.assertEqual(self.level_writes(), [])
+
   def test_stock_long_does_not_start_bridge(self):
     self.cp.openpilotLongitudinalControl = False
     with patch("opendbc.car.rivian.carstate.RivianBridge") as bridge:

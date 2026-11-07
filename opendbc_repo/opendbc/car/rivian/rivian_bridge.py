@@ -1,4 +1,4 @@
-"""TCM bridge polling and personality persistence, outside the 100 Hz control loop."""
+"""TCM bridge polling and personality / follow level persistence, outside the 100 Hz control loop."""
 
 import json
 import math
@@ -18,6 +18,12 @@ POLL_INTERVAL = 0.3
 STALE_AFTER = 2.0
 BACKGROUND_CORES = {0, 1, 2, 3}
 RT_CORES = {4, 5, 7}
+# truck stalk follow levels, RivianFollowLevel (0 = none, the planner uses LongitudinalPersonality then)
+FOLLOW_LEVELS = (1, 2, 3, 4)
+# the LongitudinalPersonality written for a follow level, for the UI and distance bars, and what the planner falls back
+# to once the bridge is stale: the bridge's own mapping, the nearest personality with a gap at least as long as the
+# level's (T_FOLLOW 0.6 / 1.1 / 1.8 s vs the levels' 0.6 / 1.0 / 1.4 / 1.8 s), so a fallback never follows closer
+FOLLOW_LEVEL_PERSONALITY = {1: 0, 2: 1, 3: 2, 4: 2}
 
 
 def _drop_rt_scheduling_for_this_thread():
@@ -71,6 +77,7 @@ class RivianBridge:
     self._params = params
     self._requested_personality = None
     self._last_written_personality = None
+    self._last_written_follow_level = None
     # TrafficSignOffset: 0=off, 1/2/3 = sign speed +5/10/15 %, read here so carstate never touches Params
     self.sign_offset = 1
     self._thread = threading.Thread(target=self._poll_loop, name="rivian_bridge", daemon=True)
@@ -107,6 +114,7 @@ class RivianBridge:
     while True:
       self._poll_once()
       self._sync_personality()
+      self._sync_follow_level()
       self._read_sign_offset()
       time.sleep(POLL_INTERVAL)
 
@@ -118,11 +126,11 @@ class RivianBridge:
 
   def _sync_personality(self):
     personality = self._requested_personality
-    if self.stale or self.follow_personality < 0:
+    if self.stale or self.bridge_personality < 0:
       self._last_written_personality = None
       self._requested_personality = None
       return
-    if personality is None or personality != self.follow_personality or personality == self._last_written_personality:
+    if personality is None or personality != self.bridge_personality or personality == self._last_written_personality:
       return
     try:
       if self._params is None:
@@ -133,6 +141,21 @@ class RivianBridge:
       self._last_written_personality = personality
     except Exception:
       carlog.exception("Unable to sync Rivian bridge personality")
+
+  def _sync_follow_level(self):
+    # yeet-angle-brake-levels: the truck's follow level 1-4 for the planner, 0 while the bridge is stale or has no valid
+    # level, so it falls back to LongitudinalPersonality. Written on change, from this (poll) thread only.
+    level = 0 if self.stale else max(self.follow_level, 0)
+    if level == self._last_written_follow_level:
+      return
+    try:
+      if self._params is None:
+        from openpilot.common.params import Params
+        self._params = Params()
+      self._params.put("RivianFollowLevel", level)
+      self._last_written_follow_level = level
+    except Exception:
+      carlog.exception("Unable to sync Rivian bridge follow level")
 
   def _read_sign_offset(self):
     try:
@@ -157,6 +180,18 @@ class RivianBridge:
     with self._lock:
       personality = self.state.get("follow_personality", -1)
     return personality if type(personality) is int and personality in (0, 1, 2) else -1
+
+  @property
+  def bridge_personality(self):
+    """The personality to write: the follow level's nearest one, or the bridge's follow_personality without a level."""
+    level = self.follow_level
+    return FOLLOW_LEVEL_PERSONALITY[level] if level > 0 else self.follow_personality
+
+  @property
+  def follow_level(self):
+    with self._lock:
+      level = self.state.get("follow_level", -1)
+    return level if type(level) is int and level in FOLLOW_LEVELS else -1
 
   @property
   def stale(self):

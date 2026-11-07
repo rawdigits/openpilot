@@ -128,7 +128,7 @@ class CarState(CarStateBase, CarStateExt):
 
     self.update_bridge(ret, int(cp_adas.vl["ACM_tsrCmd"]["ACM_tsrSpdDisClsMain"]))
     CarStateExt.update(self, ret, can_parsers)
-    if self.bridge is not None and not self.bridge.stale and self.bridge.follow_personality >= 0:
+    if self.bridge is not None and not self.bridge.stale and self.bridge.bridge_personality >= 0:
       # The bridge supplies the absolute gap. Do not also cycle it from the
       # kit's forwarded scroll-wheel event; retain native buttons if offline.
       ret.buttonEvents = [b for b in ret.buttonEvents if b.type != structs.CarState.ButtonEvent.Type.gapAdjustCruise]
@@ -158,7 +158,7 @@ class CarState(CarStateBase, CarStateExt):
     # Follow sync is independent of gasPressed AND cruise engagement. Keep
     # this at the top level: nesting under gas override caused 06f98b3's bug.
     if not self.bridge.stale:
-      self.bridge.request_personality(self.bridge.follow_personality)
+      self.bridge.request_personality(self.bridge.bridge_personality)
       target_cluster_ms = self.bridge.set_speed_ms
       # Accept single mph/kph steps while ignoring floating-point noise.
       if ret.cruiseState.enabled and target_cluster_ms > 0 and abs(target_cluster_ms - self._last_bridge_speed_cluster) > 0.01:

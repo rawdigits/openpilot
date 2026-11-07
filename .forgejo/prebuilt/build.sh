@@ -229,6 +229,7 @@ else
     opendbc_repo/opendbc/safety/tests/test_rivian.py \
     openpilot/selfdrive/car/tests/test_cruise_speed.py \
     openpilot/selfdrive/car/tests/test_rivian_cruise_speed.py \
+    openpilot/selfdrive/controls/tests/test_follow_levels.py \
     openpilot/selfdrive/controls/tests/test_following_distance.py \
     openpilot/selfdrive/controls/tests/test_hard_brake_parity.py \
     openpilot/selfdrive/controls/tests/test_longcontrol.py \

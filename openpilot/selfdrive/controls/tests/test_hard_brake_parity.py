@@ -133,7 +133,7 @@ def radar_lead(d_rel, v_lead, a_lead, v_ego):
 
 
 def planner_sm(lead, v_ego, personality, long_active=True):
-  services = ('radarState', 'carState', 'carControl', 'controlsState', 'selfdriveState', 'vehicleParameters', 'modelV2',
+  services = ('radarState', 'carState', 'carControl', 'controlsState', 'selfdriveState', 'selfdriveStateSP', 'vehicleParameters', 'modelV2',
               'carStateSP', 'liveMapDataSP', 'gpsLocation')
   sm = {s: getattr(messaging.new_message(s), s) for s in services}
   sm['radarState'].leadOne = lead

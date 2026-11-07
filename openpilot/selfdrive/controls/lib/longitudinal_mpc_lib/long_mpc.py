@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import time
+from typing import NamedTuple
 import numpy as np
 from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
@@ -64,7 +65,40 @@ COMFORT_BRAKE_AGGRESSIVE = 3.5
 STOP_DISTANCE = 3.0
 MIN_X_LEAD_FACTOR = 0.5
 
-def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
+class FollowLevel(NamedTuple):
+  """Rivian truck follow level 1-4 (yeet-angle-brake-levels, see MPC_TUNING.md), passed where a personality goes.
+  Level 1 is aggressive and level 4 relaxed exactly, 2 and 3 are evenly between them in every per-personality value.
+  hard: the planner is hard braking, the MPC cost weights (jerk factor, jerk cost) are then level HARD_BRAKE_COST_LEVEL's,
+  so levels 2 and 3 brake as quickly as level 1 (T_FOLLOW, comfort brake and the cruise tables stay the level's)."""
+  level: int
+  hard: bool = False
+
+
+FOLLOW_LEVELS = (1, 2, 3, 4)
+HARD_BRAKE_COST_LEVEL = {1: 1, 2: 1, 3: 1, 4: 4}
+
+
+def follow_interp(personality, get, cost=False):
+  """get(personality) for a personality. For a FollowLevel, (1 - w) * aggressive + w * relaxed with w = (level - 1) / 3,
+  exactly the aggressive value at level 1 and the relaxed one at level 4. cost: an MPC cost weight (FollowLevel.hard)."""
+  if not isinstance(personality, FollowLevel):
+    return get(personality)
+  if personality.level not in FOLLOW_LEVELS:
+    raise NotImplementedError("Follow level not supported")
+  level = HARD_BRAKE_COST_LEVEL[personality.level] if cost and personality.hard else personality.level
+  # the ends are the personalities' own values, not computed from both
+  if level == FOLLOW_LEVELS[0]:
+    return get(log.LongitudinalPersonality.aggressive)
+  if level == FOLLOW_LEVELS[-1]:
+    return get(log.LongitudinalPersonality.relaxed)
+  w = (level - 1) / (len(FOLLOW_LEVELS) - 1)
+  aggressive, relaxed = get(log.LongitudinalPersonality.aggressive), get(log.LongitudinalPersonality.relaxed)
+  if isinstance(aggressive, list):
+    return [(1 - w) * a + w * r for a, r in zip(aggressive, relaxed, strict=True)]
+  return (1 - w) * aggressive + w * relaxed
+
+
+def _get_jerk_factor(personality):
   if personality==log.LongitudinalPersonality.relaxed:
     return 1.0
   elif personality==log.LongitudinalPersonality.standard:
@@ -74,11 +108,22 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
+def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
+  return follow_interp(personality, _get_jerk_factor, cost=True)
 
-def get_j_ego_factor(personality=log.LongitudinalPersonality.standard):
+
+def _get_j_ego_factor(personality):
   return J_EGO_FACTOR_AGGRESSIVE if personality==log.LongitudinalPersonality.aggressive else 1.0
 
-def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
+def get_j_ego_cost(personality=log.LongitudinalPersonality.standard):
+  # the MPC jerk cost, a follow level interpolates the cost itself (not the jerk factor and the factor on top of it)
+  return follow_interp(personality, lambda p: _get_jerk_factor(p) * _get_j_ego_factor(p) * J_EGO_COST, cost=True)
+
+def get_j_ego_factor(personality=log.LongitudinalPersonality.standard):
+  return get_j_ego_cost(personality) / (get_jerk_factor(personality) * J_EGO_COST) if isinstance(personality, FollowLevel) else \
+    _get_j_ego_factor(personality)
+
+def _get_T_FOLLOW(personality):
   if personality==log.LongitudinalPersonality.relaxed:
     return 1.80
   elif personality==log.LongitudinalPersonality.standard:
@@ -88,7 +133,10 @@ def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
-def get_comfort_brake(personality=log.LongitudinalPersonality.standard):
+def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
+  return follow_interp(personality, _get_T_FOLLOW)
+
+def _get_comfort_brake(personality):
   if personality==log.LongitudinalPersonality.relaxed:
     return COMFORT_BRAKE
   elif personality==log.LongitudinalPersonality.standard:
@@ -97,6 +145,9 @@ def get_comfort_brake(personality=log.LongitudinalPersonality.standard):
     return COMFORT_BRAKE_AGGRESSIVE
   else:
     raise NotImplementedError("Longitudinal personality not supported")
+
+def get_comfort_brake(personality=log.LongitudinalPersonality.standard):
+  return follow_interp(personality, _get_comfort_brake)
 
 def get_stopped_equivalence_factor(v_lead, comfort_brake=COMFORT_BRAKE):
   return (v_lead**2) / (2 * comfort_brake)
@@ -288,7 +339,7 @@ class LongitudinalMpc:
   def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard):
     jerk_factor = get_jerk_factor(personality)
     a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0
-    j_ego_cost = jerk_factor * get_j_ego_factor(personality) * J_EGO_COST
+    j_ego_cost = get_j_ego_cost(personality)
     cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, j_ego_cost]
     constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
     self.set_cost_weights(cost_weights, constraint_cost_weights)

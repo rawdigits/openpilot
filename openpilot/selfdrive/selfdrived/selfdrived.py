@@ -148,6 +148,7 @@ class SelfdriveD(CruiseHelper):
       max(log.LongitudinalPersonality.schema.enumerants.values()),
       self.params
     )
+    self.follow_level = 0  # RivianFollowLevel, see publish_selfdriveState
     self.recalibrating_seen = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
@@ -635,6 +636,8 @@ class SelfdriveD(CruiseHelper):
     icbm.vTarget = self.icbm.v_target
 
     self.button_state_tracker.publish(ss_sp)
+    # yeet-angle-brake-levels: the Rivian truck follow level 1-4 the planner uses instead of the personality, 0 = none
+    ss_sp.followLevel = self.follow_level if self.follow_level in (1, 2, 3, 4) else 0
 
     self.pm.send('selfdriveStateSP', ss_sp_msg)
 
@@ -667,6 +670,7 @@ class SelfdriveD(CruiseHelper):
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
       self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+      self.follow_level = self.params.get("RivianFollowLevel", return_default=True)
 
       self.mads.read_params()
       time.sleep(0.1)

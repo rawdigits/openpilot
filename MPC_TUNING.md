@@ -21,7 +21,9 @@ Implementation: `openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.
 
 The bridge supplies absolute personality values through the existing
 `LongitudinalPersonality` param. Standard is the base's default. Legacy Rivian
-levels map to 0 / 1 / 2 / 2; the TCM bridge owns that conversion.
+levels map to 0 / 1 / 2 / 2; the TCM bridge owns that conversion. Since
+yeet-angle-brake-levels the planner follows the truck's four levels directly
+(`RivianFollowLevel`), see the end of this file.
 
 These are the yeetfollow source-tip values, including the inherited `40955a998`
 3 m stop distance and 3 m/s² comfortable braking (automotive/openpilot#4). The
@@ -371,3 +373,125 @@ Which planner is in use is visible on the device: `longitudinalPlanSP.hardBrake`
 `prev_planner` / `planner` (`stock` or `hard`), `aTarget` (the output that cycle), `vEgo` and the plan `source`.
 `test_hard_brake_published` checks the flag is True while the hard MPC is used in two hard stops, False all through
 steady following, and that each switch logs one event.
+
+## yeet-angle-brake-levels: four follow levels from the truck stalk
+
+Ryan, 2026-11-07: the TCM bridge maps the truck's stalk levels 1-4 to personality 0 / 1 / 2 / 2, so levels 3 and 4 drove
+the same. The planner now follows the level itself (the bridge's `follow_level`, unchanged bridge). Level 1 is the
+aggressive personality and level 4 the relaxed one, bit for bit. Levels 2 and 3 are 1/3 and 2/3 of the way from aggressive to relaxed
+in every per-personality value. Standard (personality 1) isn't one of the truck's levels any more, but personality 0 / 1 / 2 work
+as before whenever there is no level (UI, no or stale bridge).
+
+| Per-level value (`FollowLevel`, `long_mpc.follow_interp`) | level 1 (aggressive) | level 2 | level 3 | level 4 (relaxed) |
+|---|---:|---:|---:|---:|
+| T_FOLLOW (s) | 0.60 | 1.00 | 1.40 | 1.80 |
+| comfort brake (m/s²) | 3.5 | 3.33 | 3.17 | 3.0 |
+| jerk factor (a-change cost x) | 0.2 | 0.47 | 0.73 | 1.0 |
+| MPC jerk cost (`J_EGO_COST` x jerk factor x factor) | 0.5 | 2.0 | 3.5 | 5.0 |
+| A_CRUISE_MAX_VALS / J_CRUISE_VALS at 0 / 10 / 25 / 40 m/s | 2.0 / 1.8 / 1.4 / 1.1 | 1.87 / 1.6 / 1.2 / 0.93 | 1.73 / 1.4 / 1.0 / 0.77 | 1.6 / 1.2 / 0.8 / 0.6 |
+| MPC costs while hard braking (`HARD_BRAKE_COST_LEVEL`) | level 1 | level 1 | level 1 | level 4 |
+
+The jerk cost is interpolated as a cost (0.5 → 5.0), not as its two factors, so the MPC weights of levels 2 and 3 are
+evenly between level 1's and level 4's (`test_between_is_evenly_interpolated`). Everything else in the planner and MPC
+(`A_CHANGE_COST`, `DANGER_ZONE_COST`, `STOP_DISTANCE`, `ACCEL_MIN`/`MAX`, the -6.5 hard MPC, the release slew) has no
+per-personality value and is the same for every level. Both MPCs get the level, so the hard planner's weights still match the
+normal MPC's every cycle (`test_hard_mpc_uses_the_tune`, `test_hard_braking_costs`).
+
+### Data flow
+
+- `rivian_bridge.py` (poll thread, 3 Hz, already off the RT cores): `follow_level` is valid only as an int 1-4. Each poll,
+  `_sync_follow_level` writes the new `RivianFollowLevel` param (INT, cleared on manager start and onroad) when it changes,
+  from the poll thread only, as `_sync_personality` does: the level, or 0 when it's missing, 0, 5, another type, or the bridge is
+  stale (stale flag, no answer for 2 s, failed HTTP). It retries a failed write on the next poll.
+- `LongitudinalPersonality` is still written (same path, same dedup): with a valid level, the level's personality
+  `FOLLOW_LEVEL_PERSONALITY` 1→0, 2→1, 3→2, 4→2, else the bridge's `follow_personality` as before. That's the bridge's own mapping. For
+  level 3 (1.4 s) that's relaxed (1.8 s), not standard (1.1 s), so when the bridge goes stale mid-drive and the planner falls
+  back to this personality, it never follows closer than the level did. The UI and the distance bars show the
+  personality, so level 3 and 4 still look alike on the comma's screen (the truck's own HUD shows the level). The gap-button filter in
+  `carstate.py` applies whenever the bridge supplies either a level or a personality.
+- `selfdrived` reads `RivianFollowLevel` in its 10 Hz params thread, next to `LongitudinalPersonality`, and publishes it as
+  `selfdriveStateSP.followLevel` (new field @4, 0 unless 1-4).
+- The planner (`get_personality`) uses `FollowLevel(followLevel)` when it is 1-4, else `selfdriveState.personality` as before.
+  Thumb-wheel change to planner: up to 0.33 s poll + 0.1 s params read + one planner cycle, about 0.5 s worst case, as for the
+  personality today.
+
+`FollowLevel` is a separate type passed where a personality goes (`get_T_FOLLOW`, `get_comfort_brake`, `get_jerk_factor`,
+`get_j_ego_cost`, `get_max_accel`, `get_cruise_jerk`). Personality integers take the old code path, so non-Rivian cars, the
+UI and stale-bridge driving are unchanged, and levels 1 and 4 return the personalities' own values, not computed from both
+(`test_ends_are_the_personalities`). I didn't use a float "follow position" 0..2 on the personality path: standard is a
+different tune (jerk factor 1.0 vs 0.73 at its T_FOLLOW), and making 1.0 mean anything other than standard would change it.
+
+### Hard braking for levels 2 and 3
+
+Plain interpolation also interpolates the costs that make level 1 react fast (jerk factor 0.2, jerk cost 0.5). With those
+costs between level 1's and 4's, level 2 reacts more slowly than level 1 but follows much closer than level 4. In the hard stops
+it ended closer to the lead than level 1 (plain interpolation, same plant):
+
+| Scenario (min gap m, min a) | level 1 | level 2 | level 3 | level 4 |
+|---|---|---|---|---|
+| stop 20@3.0, settled (min gap m, min a) | 0.84, -3.62 | 0.77, -3.44 | 1.37, -3.00 | 1.90, -2.74 |
+| stop 20@5.0, settled (min gap m, min a) | 1.40, -5.57 | 0.59, -4.86 | 1.17, -4.18 | 1.79, -3.80 |
+| stop 30@4.0, settled (min gap m, min a) | 0.38, -4.80 | 0.02, -4.59 | 0.98, -3.95 | 1.76, -3.72 |
+| stop 30@6.0, settled (min gap m, min a) | 0.93, -6.45 | -0.14, -6.18 | 0.78, -5.30 | 1.66, -4.94 |
+| stop 35@6.5, settled (min gap m, min a) | -0.81, -6.50 | -0.55, -6.48 | 0.63, -5.86 | 1.63, -5.50 |
+| lead brakes -6 from 30, 30 m (min gap m, min a) | 0.93, -6.32 | -0.50, -6.39 | -0.89, -5.97 | -0.75, -5.57 |
+| 35 m/s, lead 25 at 24 m (min gap m, min a) | 10.81, -5.25 | 10.36, -4.90 | 10.81, -4.96 | 11.29, -5.09 |
+| lead brakes -4 from 25, 1s gap (min gap m, min a) | 1.06, -4.73 | -0.01, -4.52 | 0.07, -4.11 | 0.45, -3.72 |
+| stopped car at 30 m/s, 70 m (min gap m, min a) | 0.09, -6.50 | -1.16, -6.50 | -2.53, -6.50 | -3.47, -6.50 |
+
+So while the planner is hard braking (`hard_brake`, the -6.5 hard MPC in use, a9920129c's switching), levels 2 and 3 plan with
+level 1's cost weights (`HARD_BRAKE_COST_LEVEL`, `FollowLevel.hard`): the same jerk factor 0.2 and jerk cost 0.5 the aggressive tune brakes
+with. T_FOLLOW, comfort brake and the cruise tables stay the level's. Both MPCs use them. On the cycle hard braking starts
+both are solved again from the same state (previous plans and FCW count restored), so the plan used brakes with them from the
+first hard braking cycle. On the cycle it ends the old ones still apply (decided after the solve). Levels 1 and 4 never take this path: their planner is
+the personalities' code path exactly. Following, closing, pull-away and re-close of levels 2 and 3 never hard brake, so they're
+the plain interpolation. I scanned the hard braking cost level from 1.0 to 2.0 (interpolated like a level, on an intermediate build
+without the restored state for the re-solve, within 0.2 m of the final numbers). Level 2 stays at or past level 1's min gap in every stop at 1.0 and 1.1, not from 1.2 (stop 20@5.0: 1.34 m vs
+level 1's 1.40). 1.0 has the most margin and is an existing tune (aggressive's braking) rather than a new blend.
+
+### Per level
+
+Maneuver plant, Rivian R1 CarParams (kit path), as in the tables above. Steady gap: 60 s behind a constant-speed lead. Pull-away:
+settled at the level's gap, the lead accelerates at 2 m/s² by +10 m/s, mean accel over the next 6 s. Re-close: the lead +3 m/s
+at 1.5 m/s², time until the gap is back within 0.05 s of the level's gap (the measure used above), and time until the gap error (m
+past the level's gap) is half its peak. Hard stops "v@decel": settled at the level's gap, the lead brakes to 0. The other hard stops
+are `test_hard_brake_parity`'s cap-limited scenarios with the same start for every level. Min gap below 0 is contact.
+Generated by `python openpilot/selfdrive/controls/tests/test_follow_levels.py`.
+
+| | level 1 | level 2 | level 3 | level 4 |
+|---|---|---|---|---|
+| T_FOLLOW (s) | 0.60 | 1.00 | 1.40 | 1.80 |
+| steady gap 30 / 50 / 70 mph (m) | 11.1 / 16.4 / 21.8 | 16.4 / 25.4 / 34.3 | 21.8 / 34.3 / 46.8 | 27.1 / 43.2 / 59.4 |
+| pull-away mean accel 10 / 20 / 30 m/s (m/s²) | 1.38 / 1.22 / 1.08 | 1.19 / 1.04 / 0.91 | 1.05 / 0.89 / 0.77 | 0.91 / 0.74 / 0.62 |
+| re-close after lead +3, gap within 0.05 s, 10 / 20 / 30 m/s (s) | 11.3 / 10.7 / 8.95 | 14.1 / 13.85 / 12.5 | 14.9 / 14.1 / 12.15 | 14.85 / 12.9 / 10.35 |
+| re-close after lead +3, gap error halved, 10 / 20 / 30 m/s (s) | 9.2 / 11.3 / 13.45 | 11.05 / 13.3 / 15.6 | 11.95 / 14.35 / 16.7 | 12.6 / 15.05 / 17.45 |
+| stop 20@3.0, settled (min gap m, min a) | 0.84, -3.62 | 1.31, -3.75 | 1.37, -3.00 | 1.90, -2.74 |
+| stop 20@5.0, settled (min gap m, min a) | 1.40, -5.57 | 1.54, -4.71 | 1.92, -4.72 | 1.79, -3.80 |
+| stop 30@4.0, settled (min gap m, min a) | 0.38, -4.80 | 1.54, -4.38 | 1.92, -4.64 | 1.76, -3.72 |
+| stop 30@6.0, settled (min gap m, min a) | 0.93, -6.45 | 1.48, -5.71 | 1.94, -5.63 | 1.66, -4.94 |
+| stop 35@6.5, settled (min gap m, min a) | -0.81, -6.50 | 1.45, -6.25 | 1.94, -6.06 | 1.63, -5.50 |
+| lead brakes -6 from 30, 30 m (min gap m, min a) | 0.93, -6.32 | 1.42, -5.78 | 1.95, -5.92 | -0.75, -5.57 |
+| 35 m/s, lead 25 at 24 m (min gap m, min a) | 10.81, -5.25 | 13.66, -6.11 | 14.83, -6.45 | 11.29, -5.09 |
+| lead brakes -4 from 25, 1s gap (min gap m, min a) | 1.06, -4.73 | 1.52, -4.38 | 1.79, -4.66 | 0.45, -3.72 |
+| stopped car at 30 m/s, 70 m (min gap m, min a) | 0.09, -6.50 | 0.62, -6.50 | 0.66, -6.50 | -3.47, -6.50 |
+
+- Level 1 and level 4 columns are the aggressive and relaxed numbers in the tables above (pull-away, re-close, steady and stops 1.38 /
+  1.22 / 1.08, 11.3 / 10.7 / 8.95, the yeet-angle-brake-smooth stops). Bit for bit: `TestFollowLevelEnds` runs every
+  `test_hard_brake_parity` scenario of the personality (39 following, 4 cap-limited each), the 23:01Z flicker, the
+  `test_following_distance` scenario and pull-away / hard stops with the follow level and the personality set to standard, and
+  compares the output arrays with `==`.
+- Steady gap, pull-away and the halved gap error are evenly spaced and monotonic from level 1 to 4.
+- Re-close to within 0.05 s isn't monotonic, and level 4 is faster than levels 2-3 at 20 and 30 m/s. That's the
+  measure, not the planner: the gap error after the lead pulls away is about the same in metres for every level (peak 2.1-2.5 m,
+  `reclose.py` traces), and 0.05 s is 1 m at 20 m/s at every level. Level 4's error decays slowest (the halved column) but starts
+  smallest. Levels 1 / 4 match the earlier tables, which used the same measure.
+- Hard stops: level 2 and 3 never end closer than level 1 in the same scenario (`test_hard_stop_never_closer_than_level_1`),
+  and in the stops from a settled gap they're ordered level 1 ≤ 2 ≤ 3. With level 1's braking costs and a longer gap, levels 2 and 3 end
+  further back than level 4 (relaxed's costs) in most stops. The stopped car at 30 m/s, 70 m is the closest: 0.62 / 0.66 m vs
+  0.09 m (level 1) and -3.47 m (level 4, relaxed).
+
+Tests (`test_follow_levels.py`, in the prebuilt CI): the per-level values and the hard braking costs, level 1 / 4 bit for bit,
+monotonic levels and the level-1 min-gap guard (from the table's runs), both MPCs' weights every cycle, the re-solve on the first hard
+braking cycle with one FCW count, a level change every cycle and while following. `test_rivian_bridge.py`: level sync 1-4
+with the personality written alongside, fallback for missing / 0 / 5 / -1 / "2" / 2.0 / True / None and stale (flag, timeout,
+failed HTTP), retry, written only from the poll thread and never from `CarState.update`. No vehicle validation yet.
